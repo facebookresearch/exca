@@ -129,6 +129,35 @@ def test_non_corruption_errors_preserve_db(tmp_path: Path) -> None:
     reg.close()
 
 
+def test_query_time_corruption_resets_db(tmp_path: Path) -> None:
+    """A DB corrupted *while a connection is cached* (concurrent writer /
+    job array sharing a folder, exca #304) must be reset on the next query,
+    not poison the connection forever.
+
+    Regression: "file is not a database" is raised as the base
+    ``sqlite3.DatabaseError``, which ``_safe_execute`` did not match (it
+    only reset on ``sqlite3.OperationalError``), so the corrupt file
+    survived and every subsequent call kept failing."""
+    reg = errors.ErrorRegistry(tmp_path)
+    reg._plant(["seed"])
+    db_path = tmp_path / "errors.db"
+    assert db_path.exists()
+
+    # Corrupt the file in place while the connection is still cached.
+    db_path.write_bytes(b"NOT A SQLITE DB")
+
+    # The query degrades to the empty fallback...
+    assert reg.get(["seed"]) == set()
+    # ...and the corrupt file is reset, so the registry heals instead of
+    # failing forever on a poisoned cached connection.
+    assert not db_path.exists()
+
+    # A subsequent operation recreates a working DB from scratch.
+    reg._plant(["recovered"])
+    assert reg.get(["recovered"]) == {"recovered"}
+    reg.close()
+
+
 def test_concurrent_writers(tmp_path: Path) -> None:
     """Parallel writers all land via busy-timeout retries."""
     n_threads, per_thread = 8, 25

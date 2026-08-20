@@ -226,7 +226,9 @@ class AdvisoryRegistry:
             msg = str(e).lower()
             if operational and any(h in msg for h in _LOCK_HINTS):
                 reason = "lock contention exhausted, skipping"
-            elif operational and any(h in msg for h in _CORRUPTION_HINTS):
+            elif isinstance(e, sqlite3.DatabaseError) and any(
+                h in msg for h in _CORRUPTION_HINTS
+            ):
                 reason = "corruption detected, resetting"
                 self._try_reset()
             else:
