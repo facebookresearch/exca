@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.6.2 - 26-11-30
+
 ### Other
 
 - `ContiguousMemmap`: faster loading and fewer open files when reading many cache files. [#360]
