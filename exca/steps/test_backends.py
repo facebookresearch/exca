@@ -85,8 +85,12 @@ def test_backend_execution(tmp_path: Path, backend: str) -> None:
     out1 = chain.run(1)
     out2 = chain.run(1)
     assert out1 == out2
-    job = chain.lookup(1).job()
-    assert (job is not None) == (backend == "LocalProcess")
+    handle = chain.lookup(1)
+    assert (handle.job() is not None) == (backend == "LocalProcess")
+    # in flight (pid claim): still the recorded job
+    with backends.inflight.InflightRegistry(handle.paths.step_folder) as reg:
+        reg.claim([handle.uid])
+    assert (handle.job() is not None) == (backend == "LocalProcess")
 
 
 def test_slurm_backend_param_forwarding(

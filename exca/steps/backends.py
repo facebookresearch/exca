@@ -238,9 +238,9 @@ class LookupHandle:
         try:
             with inflight.InflightRegistry(self.paths.step_folder) as reg:
                 info = reg.get([self.uid])
-            if self.uid in info:
-                live = info[self.uid].liveness
-                return live.job if isinstance(live, inflight.Slurm) else None
+            live = info[self.uid].liveness if self.uid in info else None
+            if isinstance(live, inflight.Slurm):
+                return live.job
             with jobregistry.JobRegistry(self.paths.step_folder) as reg:
                 job = reg.get([self.uid]).get(self.uid)
             if job is not None:
