@@ -185,6 +185,19 @@ def test_memmap_array(tmp_path: Path) -> None:
     np.testing.assert_array_almost_equal(ctx.load(info2), a2)
 
 
+def test_memmap_array_reloads_after_a_partial_cached_read(tmp_path: Path) -> None:
+    ctx = DumpContext(tmp_path)
+    original = np.array([1, 2, 3], dtype=np.int64)
+    with ctx:
+        info = ctx.dump(original, cache_type="MemmapArray")
+    np.testing.assert_array_equal(ctx.load(info), original)
+
+    with (tmp_path / info["filename"]).open("ab") as stream:
+        stream.write(np.array([4], dtype=original.dtype).tobytes())
+    shifted_info = {**info, "offset": info["offset"] + original.itemsize}
+    np.testing.assert_array_equal(ctx.load(shifted_info), [2, 3, 4])
+
+
 def test_static_wrapper_collision_and_delete(tmp_path: Path) -> None:
     """StaticWrapper detects filename collision, and delete removes the file."""
     ctx = DumpContext(tmp_path, key="same_key")
