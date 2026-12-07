@@ -48,6 +48,7 @@ def test_torch_roundtrip(tmp_path: Path, data: torch.Tensor) -> None:
     ctx = dumpcontext.DumpContext(tmp_path, key="tensor")
     with ctx:
         info = ctx.dump(data, cache_type="TorchTensor")
+    assert sum(f.stat().st_size for f in tmp_path.rglob("*.data")) == data.nbytes
     reloaded = ctx.load(info)
     torch.testing.assert_close(reloaded, data)
 
