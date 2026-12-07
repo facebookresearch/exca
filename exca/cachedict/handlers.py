@@ -68,7 +68,7 @@ class MemmapArray:
                 lambda: np.memmap(ctx.folder / filename, mode="r", order="C"),
             )
             data = mm[offset : offset + length]
-            if data.size:
+            if data.nbytes == length:
                 break
             ctx.invalidate(cache_key)
         return data.view(dtype=dtype).reshape(shape)
