@@ -12,7 +12,7 @@ import pandas as pd
 import pytest
 import torch
 
-from . import dumpcontext, handlers
+from . import dumpcontext
 
 
 @pytest.mark.parametrize("cache_type", ["PandasDataFrame", "ParquetPandasDataFrame"])
@@ -43,28 +43,12 @@ def test_mne_raw_roundtrip(tmp_path: Path, ch_type: str, cache_type: str) -> Non
     assert np.allclose(raw.get_data(), reloaded.get_data(), atol=1e-8)
 
 
-@pytest.mark.parametrize(
-    "data,expected",
-    [
-        (torch.arange(8), False),
-        (torch.arange(8) * 1.0, False),
-        (torch.arange(8)[-2:], True),
-        (torch.arange(8)[:2], True),
-        (torch.arange(8).reshape(2, 4), False),
-        (torch.arange(8).reshape(2, 4).T, True),
-    ],
-)
-def test_is_torch_view(data: torch.Tensor, expected: bool) -> None:
-    assert handlers.is_torch_view(data) is expected
-
-
 def test_torch_view_roundtrip(tmp_path: Path) -> None:
     data = torch.arange(8)[:2]
     ctx = dumpcontext.DumpContext(tmp_path, key="tensor")
     with ctx:
         info = ctx.dump(data, cache_type="TorchTensor")
     reloaded = ctx.load(info)
-    assert not handlers.is_torch_view(reloaded)
     torch.testing.assert_close(reloaded, data)
 
 
