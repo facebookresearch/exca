@@ -22,19 +22,6 @@ from exca import utils
 from .contiguous import ContiguousMemmap
 from .dumpcontext import DumpContext
 
-
-def is_torch_view(x: tp.Any) -> bool:
-    """Check if a torch tensor is a view (non-contiguous or shared storage).
-    Dumping a view would dump the full underlying storage, so callers
-    should clone beforehand."""
-    import torch
-
-    if not isinstance(x, torch.Tensor):
-        raise TypeError("is_torch_view should only be called on tensors")
-    storage_size = len(x.untyped_storage()) // x.dtype.itemsize
-    return storage_size != x.numel() or not x.is_contiguous()
-
-
 # =============================================================================
 # MemmapArray (default for np.ndarray)
 # =============================================================================
@@ -131,10 +118,7 @@ class TorchTensor:
 
         if not isinstance(value, torch.Tensor):
             raise TypeError(f"Expected torch Tensor but got {value} ({type(value)})")
-        if is_torch_view(value):
-            value = value.clone()
-        arr = value.detach().cpu().contiguous().numpy()
-        return MemmapArray.__dump_info__(ctx, np.ascontiguousarray(arr))
+        return MemmapArray.__dump_info__(ctx, value.detach().cpu().numpy())
 
     @classmethod
     def __load_from_info__(cls, ctx: DumpContext, **kwargs: tp.Any) -> tp.Any:
