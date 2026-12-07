@@ -43,8 +43,8 @@ def test_mne_raw_roundtrip(tmp_path: Path, ch_type: str, cache_type: str) -> Non
     assert np.allclose(raw.get_data(), reloaded.get_data(), atol=1e-8)
 
 
-def test_torch_view_roundtrip(tmp_path: Path) -> None:
-    data = torch.arange(8)[:2]
+@pytest.mark.parametrize("data", [torch.arange(8)[:2], torch.tensor(7)])
+def test_torch_roundtrip(tmp_path: Path, data: torch.Tensor) -> None:
     ctx = dumpcontext.DumpContext(tmp_path, key="tensor")
     with ctx:
         info = ctx.dump(data, cache_type="TorchTensor")
