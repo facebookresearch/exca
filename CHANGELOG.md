@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Other
+
+- `workdir`: also applies to runs in the current process, and needs no infra `folder` when `workdir.folder` is set; reusing a copy that differs from the code warns, or raises when jobs run in the current process. [#100]
+
 ## 0.6.2 - 26-11-30
 
 ### Other

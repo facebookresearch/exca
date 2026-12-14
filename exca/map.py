@@ -407,7 +407,10 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
             # avoid processing same files at same time if several jobs overlap
             np.random.shuffle(missing)
             reg = self._inflight_registry()
-            with inflight.inflight_session(reg, [k for k, _ in missing]) as claim:
+            with (
+                inflight.inflight_session(reg, [k for k, _ in missing]) as claim,
+                self._work_env(),
+            ):
                 missing = self._recheck_after_wait(missing, claim)
                 if pool is None and missing:
                     msg = "Computing %s missing items"

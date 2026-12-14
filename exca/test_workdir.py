@@ -91,7 +91,7 @@ def test_workdir_widens_private_source(tmp_path: Path) -> None:
     assert stat.S_IMODE(copied.stat().st_mode) == 0o755, "copy must stay traversable"
 
 
-def test_double_workdir(tmp_path: Path) -> None:
+def test_double_workdir(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     folder = tmp_path / "folder"
     folder.mkdir()
     (folder / "a_file.py").touch()
@@ -99,10 +99,24 @@ def test_double_workdir(tmp_path: Path) -> None:
     with wdir.activate():
         fp = Path("folder/a_file.py").absolute()
         assert fp.exists()
+        pycache = fp.parent / "__pycache__"
+        pycache.mkdir()
+        (pycache / "a_file.cpython-312.pyc").touch()  # written when running from the copy
         with wdir.activate():
             fp2 = Path("folder/a_file.py").absolute()
             assert fp2.exists()
     assert fp == fp2
+    with wdir.activate():
+        pass
+    assert "differs" not in caplog.text, "unchanged copy (bytecode aside) must not warn"
+    (folder / "a_file.py").write_text("x = 1\n", encoding="utf8")
+    (folder / "b_file.py").touch()
+    with wdir.activate():
+        pass
+    assert "for 2 file(s) (eg: ['a_file.py', 'b_file.py'])" in caplog.text
+    with pytest.raises(RuntimeError, match="jobs run in this process"):
+        with wdir.activate(in_process=True):
+            pass
 
 
 def test_workdir_clean_repo(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

@@ -399,6 +399,18 @@ def test_tricky_update(tmp_path: Path) -> None:
     assert isinstance(wxp.infra.workdir, WorkDir)
 
 
+def test_workdir_no_cache(tmp_path: Path) -> None:
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "a.py").write_text("x = 1\n", encoding="utf8")
+    infra: tp.Any = {"workdir": {"folder": tmp_path / "code", "copied": [pkg]}}
+    assert Base(infra=infra).func() == 24
+    assert (tmp_path / "code" / "pkg" / "a.py").exists()
+    (pkg / "a.py").write_text("x = 2\n", encoding="utf8")
+    with pytest.raises(RuntimeError, match="differs from"):
+        Base(infra=infra).func()
+
+
 def test_missing_base_model() -> None:
     with pytest.raises(RuntimeError):
 
