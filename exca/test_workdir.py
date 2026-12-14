@@ -6,6 +6,9 @@
 
 import logging
 import os
+import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -22,7 +25,7 @@ def test_identify_bad_package() -> None:
     assert "failed to import it" in str(exc_info.value)
     with pytest.raises(ValueError) as exc_info:
         workdir.identify_path("pytest")
-    assert "not been installed from source" in str(exc_info.value)
+    assert "is not editable" in str(exc_info.value)
 
 
 def test_identify_file(tmp_path: Path) -> None:
@@ -71,31 +74,91 @@ def test_workdir_absolute(tmp_path: Path) -> None:
         assert Path("folder/a_file.py").exists()
 
 
+def test_workdir_widens_private_source(tmp_path: Path) -> None:
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    fp = folder / "a_file.py"
+    fp.touch()
+    fp.chmod(0o600)
+    folder.chmod(0o700)
+    mask = os.umask(0o022)
+    try:
+        wdir = workdir.WorkDir(folder=tmp_path / "new", copied=[folder])
+        with wdir.activate():
+            copied = Path("folder").absolute()
+    finally:
+        os.umask(mask)
+    assert stat.S_IMODE(copied.stat().st_mode) == 0o755, "copy must stay traversable"
+
+
+def test_double_workdir(tmp_path: Path) -> None:
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / "a_file.py").touch()
+    wdir = workdir.WorkDir(folder=tmp_path / "new", copied=[folder])
+    with wdir.activate():
+        fp = Path("folder/a_file.py").absolute()
+        assert fp.exists()
+        with wdir.activate():
+            fp2 = Path("folder/a_file.py").absolute()
+            assert fp2.exists()
+    assert fp == fp2
+
+
 def test_workdir_clean_repo(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     # raises if not clean:
     wd = workdir.WorkDir(folder=tmp_path, log_commit=True, copied=[Path(__file__).parent])
     assert len(caplog.records) == 1
     assert "Current git hash" in caplog.records[0].message
-    repo = "exca" if "exca" in MapInfra.__module__ else "brainai"
+    # _commits keyed by source repo's top-level dir name
+    repo = Path(__file__).parents[1].name
     assert repo in wd._commits
     with wd.activate():
-        assert Path("git-hashes.log").read_text().startswith(repo)
+        assert Path("git-hashes.log").read_text("utf8").startswith(repo)
 
 
-def test_workdir_editable(tmp_path: Path) -> None:
+@pytest.mark.parametrize("project", ("excatest-install", "excatest"))
+def test_identify_path_editable(tmp_path: Path, project: str) -> None:
+    pkgname = "excatest"
+
+    def uninstall() -> None:
+        cmd = [sys.executable, "-m", "pip", "uninstall", "-y", project]
+        subprocess.run(cmd, check=False)
+        sys.modules.pop("excatest", None)
+
     try:
-        wdir = workdir.WorkDir(copied=["autoconf"])
-    except:
-        pytest.skip("autoconf not installed in editable mode")
-    folder = tmp_path / "code"
-    wdir.folder = folder
-    with wdir.activate():
-        expected = folder / "autoconf/__init__.py"
-        assert expected.exists()
-        # pylint: disable=import-outside-toplevel
-        import autoconf  # type: ignore
+        # pylint: disable=unused-import
+        import excatest  # noqa  # type: ignore
+    except ImportError:
+        pass
+    else:
+        uninstall()
+        raise RuntimeError("excatest should not be installed")
 
-        assert autoconf.__file__ == str(expected)
+    # create structure
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo" / pkgname).mkdir()
+    pyproject = (Path(__file__).with_name("data") / "fake-pyproject.toml").read_text(
+        "utf8"
+    )
+
+    pyproject = pyproject.format(name=pkgname, project=project)
+    pyproject_fp = tmp_path / "repo" / "pyproject.toml"
+    pyproject_fp.write_text(pyproject)
+    (tmp_path / "repo" / pkgname / "__init__.py").write_text("hello = 12")
+    cmd = [sys.executable, "-m", "pip", "install", "-e", "."]
+    subprocess.check_call(cmd, cwd=pyproject_fp.parent)
+    # test identification (in a subprocess for install to be up to date)
+    try:
+        py = f"from exca import workdir; print(workdir.identify_path({pkgname!r}))"
+        cmd = [sys.executable, "-c", py]
+        out = subprocess.run(cmd, capture_output=True, check=False)
+        if out.returncode:
+            raise RuntimeError(out.stderr.decode("utf8"))
+        folder = Path(out.stdout.decode("utf8").strip())
+        assert (folder / "__init__.py").exists()
+    finally:
+        uninstall()
 
 
 def test_ignore(tmp_path: Path) -> None:
@@ -115,3 +178,18 @@ def test_ignore(tmp_path: Path) -> None:
     ig = workdir.Ignore(excludes=["stuff.py"])
     out = ig("somewhere", names)
     assert out == {"stuff.py"}
+
+
+def test_sys_path(tmp_path: Path) -> None:
+    # create a module in sys.path
+    sys.path.append(str(tmp_path / "stuff"))
+    fp = tmp_path / "stuff" / "mymodule.py"
+    fp.parent.mkdir()
+    fp.write_text("VALUE = 12")
+    # activate workdir
+    wdir = workdir.WorkDir(copied=["mymodule.py"])
+    folder = tmp_path / "code"
+    wdir.folder = folder
+    with wdir.activate():
+        expected = wdir.folder / "mymodule.py"
+        assert expected.exists()

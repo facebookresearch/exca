@@ -2,8 +2,8 @@
 name = "exca"
 readme = "README.md"
 authors = [{name = "Meta FAIR"}]
-requires-python = ">=3.10"
-version = "0.4.7"
+requires-python = ">=3.11"
+version = "0.6.2"
 description = "Execution and caching tool for python"
 
 dependencies = [
@@ -11,6 +11,7 @@ dependencies = [
   "pyyaml>=6.0",
   "pydantic>=2.5.0",
   "submitit>=1.5.1",
+  "orjson",  # significantly faster than json
 ]
 
 [project.urls]
@@ -30,15 +31,13 @@ dependencies = [
         "pytest>=7.4.0",
         "pytest-markdown-docs>=0.5.0",
         "psutil>=6.1.1",
-        # Format
+        "pip",
+        # Format + lint
         "tqdm>=4.65.0",
-        "black==24.3.0",
-        "isort==5.12.0",
+        "ruff>=0.15",
         "pre-commit>=3.0.0",
-        # Linters
+        # Type checking
         "mypy>=1.11.0",
-        "pylint>=2.13.9",
-        "flake8",
         # typing stubs
         "pandas-stubs",
         "types-PyYAML",
@@ -47,25 +46,54 @@ dependencies = [
         "types-psutil",
         # documentation
         "sphinx>=7.4.7",
-        # "sphinx_rtd_theme>=2.0.0",
-        # "recommonmark>=0.7.1",
-        # "autodocsumm>=0.2.12",
+        "pydata-sphinx-theme>=0.15.0",
+        "sphinx-design>=0.6.0",
+        "sphinx-copybutton>=0.5.2",
         "myst-parser>=3.0.1",
     ]
 
-[tool.black]
+[tool.ruff]
 line-length = 90
-exclude = '''
-/(
-  | \.git
-  | \.mypy_cache
-)/
-'''
-force-exclude = '''
-/(
-   scratch
-)\
-'''
+exclude = [
+    "scratch",
+    "__editable__",
+    "docs/pythonplusplus",
+    "*.ipynb",
+]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "I",   # isort
+    "W",   # pycodestyle warnings
+    "A",   # flake8-builtins (parity: redefined-builtin)
+    "B006",  # mutable default argument (parity: dangerous-default-value)
+    "PIE790",  # unnecessary-placeholder (rough parity: unnecessary-pass)
+]
+ignore = [
+    "E501",  # line too long (formatter handles this)
+    "E712",  # == True comparisons (intentional in pandas boolean filtering)
+    "E722",  # bare except (intentional in defensive data-loading code)
+    "E731",  # lambda assignment (common pattern in tests)
+    "E741",  # ambiguous variable name (l, O — intentional in math code)
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["exca"]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = [
+    "F401",  # re-exports
+    "E402",  # late imports after version check
+]
+"test_*.py" = ["F811"]   # pytest fixture redefinitions
+"**/tests/**" = ["F811"]  # pytest fixture redefinitions
+"docs*/**/*.py" = [
+    "A001",  # copyright is a standard Sphinx config variable
+    "E402",  # sphinx-gallery import structure
+    "F811",  # sphinx setup function redefinitions
+]
 
 [tool.setuptools.packages.find]
 where = ["."]  # list of folders that contain the packages (["."] by default)
@@ -78,57 +106,27 @@ namespaces = false  # to disable scanning PEP 420 namespaces (true by default)
 # still need to install with: pip install --config-settings editable_mode=strict -e .
 "exca" = ["py.typed", ".pyi"]
 
-[tool.isort]
-profile = "black"
-line_length = 90
-skip_gitignore = true
-
-[tool.pylint]
-  [tool.pylint."MESSAGES CONTROL"]
-  # disabled messages
-  # * no-member has a lot of false positive, mypy does it better
-  disable = """
-      broad-except,
-      fixme,
-      invalid-name,
-      logging-fstring-interpolation,
-      missing-docstring,
-      no-else-return,
-      no-member,
-      protected-access,
-      too-few-public-methods,
-      too-many-locals,
-      too-many-statements,
-      too-many-return-statements,
-      too-many-branches,
-      useless-import-alias,
-      unspecified-encoding,
-      use-dict-literal,
-      useless-import-alias,
-      import-outside-toplevel
-  """
-  [tool.pylint.DESIGN]
-  max-args = 6
-
-  [tool.pylint.FORMAT]
-  max-line-length = "140"
-
-  [tool.pylint.SIMILARITIES]
-  ignore-imports = "yes"
+[tool.pytest.ini_options]
+norecursedirs = ["docs/internal"]
+addopts = ["--ignore=build", "--ignore=dist"]
 
 [tool.mypy]
   plugins = ['pydantic.mypy']
   show_error_codes = true
 
 [[tool.mypy.overrides]]
-  module = ['pytest', 'setuptools', 'cloudpickle', 'mne', 'mne.*', 'nibabel', 'neuralset', 'pyarrow', 'pybv']
+  module = ['pytest', 'setuptools', 'cloudpickle', 'mne', 'mne.*', 'nibabel', 'neuralset', 'pyarrow', 'pybv', 'excatest']
   ignore_missing_imports = true
-[[tool.mypy.overrides]]
-  # some packages we do not install
-  module = ['exca.dumperloader']
-  disable_error_code = ['import-not-found', 'valid-type']
-
 [tool.pydantic-mypy]
   init_forbid_extra = true
   init_typed = true
   warn_required_dynamic_aliases = true
+
+[tool.codespell]
+# Ref: https://github.com/codespell-project/codespell#using-a-config-file
+skip = '.git,.git-meta,.gitignore,.gitattributes,*.css,*.pkl,*.svg,*.pdf,*.min.*'
+check-hidden = true
+# ignore-regex = ''
+# expec: variable name (short for "expected") used in tests
+# tring: intentional substring in elided uid hash test fixtures (string=... truncated)
+ignore-words-list = 'expec,tring'

@@ -12,8 +12,6 @@ import os
 import pickle
 import sys
 import typing as tp
-import uuid
-from datetime import datetime
 from pathlib import Path
 
 import pydantic
@@ -79,10 +77,13 @@ class SubmititMixin(pydantic.BaseModel):
     slurm_partition: optional str
         partition for the slurm job
     slurm_use_srun: bool
-        use srun in the sbatch file. This is the default in submitit, but not adviced
+        use srun in the sbatch file. This is the default in submitit, but not advised
         for jobs triggering more jobs.
     slurm_additional_parameters: optional dict
         additional parameters for slurm that are not first class parameters of this config
+    slurm_setup: optional list of str
+        shell commands to run in the sbatch script before srun (e.g. ``["module load cuda"]``).
+        Maps to submitit's ``setup`` parameter.
     conda_env: optional str/path
         path or name of a conda environment to use in the job. Note that as submitit uses a pickle
         that needs to be loaded in the job with the new conda env, the pickle needs to be
@@ -112,7 +113,8 @@ class SubmititMixin(pydantic.BaseModel):
     slurm_account: str | None = None
     slurm_qos: str | None = None
     slurm_use_srun: bool = False
-    slurm_additional_parameters: tp.Dict[str, int | str | float | bool] | None = None
+    slurm_additional_parameters: dict[str, int | str | float | bool] | None = None
+    slurm_setup: list[str] | None = None
     # other
     conda_env: Path | str | None = None  # conda env name or path
     workdir: None | WorkDir = None
@@ -208,20 +210,13 @@ class SubmititMixin(pydantic.BaseModel):
             if self.executor is not None:
                 estack.enter_context(submitit.helpers.clean_env())
             if self.workdir is not None:
-                if self.workdir.folder is None:
-                    if self.folder is None:
-                        raise ValueError("Workdir requires a folder")
-                    today = datetime.now().strftime("%Y-%m-%d")
-                    tag = f"{today}-{uuid.uuid4().hex[:6]}"
-                    uid_folder = self.uid_folder()
-                    assert uid_folder is not None  # for typing
-                    parts = uid_folder.relative_to(self.folder).parts
-                    # default to first sub-directory
-                    folder = Path(self.folder) / parts[0] / "code" / tag
-                    folder.parent.mkdir(parents=True, exist_ok=True)
-                    # bypasses freezing checks:
-                    object.__setattr__(self.workdir, "folder", folder)
-                estack.enter_context(self.workdir.activate())
+                uid_folder = self.uid_folder()
+                if self.folder is None or uid_folder is None:
+                    raise ValueError("Workdir requires a folder")
+                # default to first sub-directory
+                parts = uid_folder.relative_to(self.folder).parts
+                base_folder = Path(self.folder) / parts[0]
+                estack.enter_context(self.workdir.activate(base_folder=base_folder))
             base_dump: tp.Any = None
             if self.conda_env is not None:
                 base_dump = submitit_utils.cloudpickle_dump

@@ -6,7 +6,6 @@
 
 import collections
 import dataclasses
-import difflib
 import functools
 import inspect
 import logging
@@ -17,8 +16,9 @@ from pathlib import Path
 
 import pydantic
 
-# pylint: disable=unused-import
-from . import logconf  # noqa
+# side-effect import: configures the package logger
+import exca.logconf  # noqa: F401
+
 from . import utils
 from .confdict import ConfDict as ConfDict
 from .workdir import WorkDir
@@ -27,13 +27,39 @@ from .workdir import WorkDir
 logger = logging.getLogger(__name__)
 C = tp.TypeVar("C", bound=tp.Callable[..., tp.Any])
 ExcludeCallable = tp.Callable[[tp.Any], tp.Iterable[str]]
-Mapping = tp.MutableMapping[str, tp.Any] | tp.Iterable[tp.Tuple[str, tp.Any]]
-# add functions here that return True if mismatch with cached config can be ignored, else False
-DEFAULT_CHECK_SKIPS: tp.List[tp.Callable[[str, tp.Any, tp.Any], bool]] = []
+Mapping = tp.MutableMapping[str, tp.Any] | tp.Iterable[tuple[str, tp.Any]]
+# deprecated and ignored, only kept so that neuralset<=0.4 can still import it
+DEFAULT_CHECK_SKIPS: list[tp.Callable[[str, tp.Any, tp.Any], bool]] = []
 
 
 class Sentinel:
     pass
+
+
+@dataclasses.dataclass
+class _BaseInfraState:
+    """Ephemeral/recomputable state, stored as a PrivateAttr in
+    __pydantic_private__ and accessed via _fast_state() to bypass
+    pydantic's __getattr__ on hot paths.  Reset on pickle."""
+
+    checked_configs: bool = False
+    factory: str | None = None
+    uid: str | None = None
+    infra_method: "InfraMethod | None" = None
+    method_override: tp.Any = None
+
+
+def _fast_state(infra: "BaseInfra") -> _BaseInfraState:
+    """Read _state directly from __pydantic_private__, bypassing __getattr__
+    for fast access.
+
+    Falls back to normal access if pydantic's storage changes.
+    See test_fast_state_no_fallback for upgrade detection.
+    """
+    try:
+        return infra.__pydantic_private__["_state"]  # type: ignore[index]
+    except (KeyError, TypeError):
+        return infra._state
 
 
 @pydantic.model_validator(mode="after")
@@ -60,7 +86,8 @@ def _add_name(
             continue  # unspecified default
         imethod = default._infra_method
         if imethod is None:
-            continue
+            cls = type(obj).__name__
+            raise RuntimeError(f"Infra {name!r} on {cls} was not applied to a method.")
         imethod.infra_name = name
         if getattr(val, "_infra_name", "") not in (name, ""):
             msg = f"Cannot set name of infra to {name!r}"
@@ -101,10 +128,6 @@ def model_with_infra_validator_before(obj: tp.Any) -> tp.Any:
 
 class BaseInfra(pydantic.BaseModel):
     folder: Path | str | None = None
-    # general permission for folders and files
-    # use os.chmod / path.chmod compatible numbers, or None to deactivate
-    # eg: 0o777 for all rights to all users
-    permissions: int | str | None = 0o777
     # {folder} will be replaced by the class folder
     # {user} by user id and %j by job id
     logs: Path | str = "{folder}/logs/{user}/%j"
@@ -115,24 +138,31 @@ class BaseInfra(pydantic.BaseModel):
     # {factory} will be replaced by method name and version tag
     # {uid} by the owner class uid
     _uid_string: str = "{method},{version}/{uid}"
-    # information stored for fast access after apply is called
-    _uid: str | None = None  # stored uid once computed (and once model is frozen)
+    _state: _BaseInfraState = pydantic.PrivateAttr(default_factory=_BaseInfraState)
+    _uid: str | None = None  # deprecated: now in _state, kept for backward compat
     _obj: tp.Any = pydantic.PrivateAttr()  # pydantic model the infra is an attribute of
-    _checked_configs: bool = False  # only do it once
     _infra_name: str = ""
-    _infra_method: tp.Optional["InfraMethod"] = pydantic.PrivateAttr(
-        None
-    )  # method container
+    _infra_method: "InfraMethod | None" = pydantic.PrivateAttr(None)  # method container
+
+    def __getstate__(self) -> dict[str, tp.Any]:
+        out = super().__getstate__()
+        # Reset ephemeral state so pickled copies start fresh
+        state = out["__pydantic_private__"].get("_state")
+        if state is not None:
+            out["__pydantic_private__"]["_state"] = type(state)()
+        return out
 
     def __setstate__(self, state: tp.Any) -> None:
         if "__dict__" in state:
             d = state["__dict__"]
-            # compatiblity
+            # compatibility
             d.setdefault("version", "0")
             d.setdefault("mode", "cached")
         if "__pydantic_private__" in state:
             d = state["__pydantic_private__"]
             d.setdefault("_uid_string", "{method},{version}/{uid}")
+            if "_state" not in d:
+                d["_state"] = type(self)._state.default_factory()  # type: ignore
             # infra method can lose the name, so let's recover it
             # (in private infra in particular)
             iname = d.get("_infra_name", None)
@@ -143,7 +173,7 @@ class BaseInfra(pydantic.BaseModel):
                         imethod.infra_name = iname
         super().__setstate__(state)
 
-    def __set_name__(self, owner: tp.Type[pydantic.BaseModel], name: str) -> None:
+    def __set_name__(self, owner: type[pydantic.BaseModel], name: str) -> None:
         if not issubclass(owner, pydantic.BaseModel):
             cls = owner.__name__
             msg = f"{self.__class__.__name__} cannot be applied to {cls}:\n"
@@ -155,14 +185,24 @@ class BaseInfra(pydantic.BaseModel):
         owner._model_with_infra_validator_after = model_with_infra_validator_after  # type: ignore
         owner._model_with_infra_validator_before = model_with_infra_validator_before  # type: ignore
 
-    def _exclude_from_cls_uid(self) -> tp.List[str]:
+    def _exclude_from_cls_uid(self) -> list[str]:
         if getattr(self._infra_method, "version", None) is not None:
             return ["."]  # compatibility -> avoid uid change
         return list(set(type(self).model_fields) - {"version"})
 
     def model_post_init(self, log__: tp.Any) -> None:
+        # Pydantic's private-attr hook would otherwise shadow SubmititMixin's hook.
         super().model_post_init(log__)
-        self._set_permissions(None)  # set compatibility for permissions as string
+        if ".." in Path(self.version).parts:
+            raise ValueError(
+                f"version={self.version!r} must not contain '..': it is a path "
+                "component of the cache folder and would escape the cache root"
+            )
+
+    def __repr_args__(self) -> tp.Iterator[tuple[str | None, tp.Any]]:
+        """Compact repr: only show fields that differ from their default value."""
+        for name in self.model_dump(exclude_defaults=True):
+            yield name, getattr(self, name)
 
     def config(self, uid: bool = True, exclude_defaults: bool = False) -> ConfDict:
         """Exports the task configuration as a ConfigDict
@@ -197,83 +237,25 @@ class BaseInfra(pydantic.BaseModel):
         return cdict
 
     def _check_configs(self, write: bool = True) -> None:
-        if self._checked_configs:
+        state = _fast_state(self)
+        if state.checked_configs:
             return  # already done
         xpfolder = self.uid_folder()
         if xpfolder is None:
             return
-        configs = {
-            "uid": self.config(uid=True, exclude_defaults=True),  # minimal uid config
-            "full-uid": self.config(uid=True, exclude_defaults=False),  # all uid
-            "config": self.config(uid=False, exclude_defaults=False),  # everything
-        }
-        # check for corrupted configs (can happen in case of full storage)
-        for name in configs:
-            fp = xpfolder / f"{name}.yaml"
-            if fp.exists():
-                try:
-                    ConfDict.from_yaml(fp)
-                except Exception as e:
-                    logger.warning("Deleting corrupted config '%s': %s", fp, e)
-                    fp.unlink()
-        # errors happening when multiple processes read/rewrite same file
-        FileErrors = (OSError, FileNotFoundError)
-        # (non-defaults) uid files should match exactly
-        fp = xpfolder / "uid.yaml"
-        if fp.exists():
-            current = configs["uid"].to_yaml()
-            try:
-                expected = fp.read_text("utf8")
-            except FileErrors:
-                expected = current  # bypassing
-            if current != expected:
-                diffs = difflib.ndiff(current.splitlines(), expected.splitlines())
-                diff = "\n".join(diffs)
-                msg = (
-                    f"Inconsistent uid config for {configs['uid'].to_uid()} in '{fp}':\n"
-                )
-                msg += f"* got:\n{current!r}\n\n* but uid file contains:\n{expected!r}\n\n(see diff:\n{diff})"
-                msg += f"\n\n(this is for object: {self._obj!r})"
-                raise RuntimeError(msg)
-        fp = xpfolder / "full-uid.yaml"
-        skip_exist = False
-        if fp.exists():
-            # dump to yaml and reload to account for type transformations:
-            curr = ConfDict.from_yaml(configs["full-uid"].to_yaml()).flat()
-            try:
-                prev = ConfDict.from_yaml(fp).flat()
-                skip_exist = True  # supposedly nothing to write
-            except FileErrors:
-                prev = curr
-            if prev != curr:
-                nondefaults = set(configs["uid"].flat())
-                for key, val in curr.items():
-                    if key in nondefaults:
-                        continue
-                    if key not in prev:
-                        continue  # new field, nevermind
-                    if val != prev[key]:
-                        if any(skip(key, val, prev[key]) for skip in DEFAULT_CHECK_SKIPS):
-                            continue
-                        msg = f"Default {val!r} for {key} of {self._factory()} "
-                        msg += f"seems incompatible (used to be {prev[key]!r})"
-                        msg += f"\n(to ignore, remove {fp})"
-                        raise RuntimeError(msg)
-        self._checked_configs = True
-        # dump configs
-        if write:
-            for name, cfg in configs.items():
-                fp = xpfolder / f"{name}.yaml"
-                if fp.exists() and (name == "uid" or skip_exist):
-                    continue  # can never be changed
-                with utils.temporary_save_path(fp) as tmp:
-                    cfg.to_yaml(tmp)
-                try:
-                    self._set_permissions(fp)
-                except FileErrors:
-                    pass
+        # Create ConfigDump using self.config() which handles exclude_from_cache_uid
+        dump = utils.ConfigDump(
+            model=self._obj,
+            uid=self.config(uid=True, exclude_defaults=True),
+            full_uid=self.config(uid=True, exclude_defaults=False),
+        )
+        dump.check_and_write(xpfolder, write=write)
+        state.checked_configs = True
 
     def _factory(self) -> str:
+        state = _fast_state(self)
+        if state.factory is not None:
+            return state.factory
         cls = self._obj.__class__
         if self._infra_method is None:
             raise RuntimeError(f"Infra {self!r} was not applied to a method")
@@ -285,60 +267,69 @@ class BaseInfra(pydantic.BaseModel):
             msg = f"{cls.__name__}: set infra.apply_on(version=None) and "
             msg += f"infra: {c} = {c}(version={version!r}) for latest syntax"
             logger.warning(msg)
-        factory = f"{cls.__module__}.{cls.__qualname__ }.{name}"
+        factory = f"{cls.__module__}.{cls.__qualname__}.{name}"
         if isinstance(self._infra_method, InfraMethod):  # NOT LEGACY
             m = self._infra_method.method
-            factory = f"{m.__module__}.{m.__qualname__ }"
-            # if the method is not overriden, then use the current class name
+            factory = f"{m.__module__}.{m.__qualname__}"
+            # if the method is not overridden, then use the current class name
             current_m = getattr(cls, m.__name__)
             if isinstance(current_m, property) and self._infra_method is current_m.fget:
-                factory = f"{cls.__module__}.{cls.__qualname__ }.{name}"
+                factory = f"{cls.__module__}.{cls.__qualname__}.{name}"
+        state.factory = factory
         return factory
 
     def uid(self) -> str:
         """Returns the unique uid of the task"""
+        state = _fast_state(self)
+        if state.uid is not None:
+            return state.uid
+        # deprecated path: check legacy _uid attribute for backward compat
         if not hasattr(self, "_uid"):
             self._uid = None  # backward-compatibility
-        if self._uid is None:
-            cfg = self.config(uid=True, exclude_defaults=True)
-            uid = cfg.to_uid()
-            uid = uid if uid else "default"
-            params = dict(method=self._factory(), version=self.version, uid=uid)
-            parsed = string.Formatter().parse(self._uid_string)
-            names = {v[1] for v in parsed if v[1] is not None}
-            if names != set(params):
-                msg = f"uid_string {self._uid_string!r} should contain exactly {set(params)}"
-                msg += f"\nbut got {names} for infra applied on {self._obj!r}"
-                raise ValueError(msg)
-            self._uid = self._uid_string.format(**params)
-            utils.recursive_freeze(self._obj)
-            msg = "Froze instance %s after computing its uid: %s"
-            logger.debug(msg, repr(self._obj), self._uid)
-            # compat
-            if self.folder is not None and uid != "default":
-                folder = Path(self.folder) / self._uid
-                if not folder.exists():
-                    params["uid"] = cfg.to_uid(version=2)
-                    old = Path(self.folder) / self._uid_string.format(**params)
-                    if old.exists():
-                        # rename all folders in cache at once if possible
-                        from exca import helpers
+        if self._uid is not None:
+            state.uid = self._uid
+            return self._uid
+        cfg = self.config(uid=True, exclude_defaults=True)
+        uid = cfg.to_uid()
+        uid = uid if uid else "default"
+        params = dict(method=self._factory(), version=self.version, uid=uid)
+        parsed = string.Formatter().parse(self._uid_string)
+        names = {v[1] for v in parsed if v[1] is not None}
+        if names != set(params):
+            msg = f"uid_string {self._uid_string!r} should contain exactly {set(params)}"
+            msg += f"\nbut got {names} for infra applied on {self._obj!r}"
+            raise ValueError(msg)
+        computed = self._uid_string.format(**params)
+        state.uid = computed
+        self._uid = computed  # deprecated: kept for backward compat
+        utils.recursive_freeze(self._obj)
+        msg = "Froze instance %s after computing its uid: %s"
+        logger.debug(msg, repr(self._obj), computed)
+        # compat
+        if self.folder is not None and uid != "default":
+            folder = Path(self.folder) / computed
+            if not folder.exists():
+                params["uid"] = cfg.to_uid(version=2)
+                old = Path(self.folder) / self._uid_string.format(**params)
+                if old.exists():
+                    # rename all folders in cache at once if possible
+                    from exca import helpers
 
-                        helpers.update_uids(self.folder, dryrun=False)
-                    if old.exists():
-                        # if this very cache was not updated
-                        # (eg: because of unexpected uid_string), then fix it manually
-                        msg = "Automatic update fail, manual update to new uid: '%s' -> '%s'"
-                        logger.warning(msg, old, folder)
-                        shutil.move(old, folder)
-            latest = ConfDict.LATEST_UID_VERSION
-            # warn for mixture of versioning
-            if self.folder is not None and ConfDict.UID_VERSION != latest:
-                new = Path(self.folder) / cfg.to_uid(version=latest)
-                if new.exists():
-                    msg = "Found folder with latest version %s but currently using %s"
-                    logger.warning(msg, latest, ConfDict.UID_VERSION)
-        return self._uid
+                    helpers.update_uids(self.folder, dryrun=False)
+                if old.exists():
+                    # if this very cache was not updated
+                    # (eg: because of unexpected uid_string), then fix it manually
+                    msg = "Automatic update fail, manual update to new uid: '%s' -> '%s'"
+                    logger.warning(msg, old, folder)
+                    shutil.move(old, folder)
+        latest = ConfDict.LATEST_UID_VERSION
+        # warn for mixture of versioning
+        if self.folder is not None and ConfDict.UID_VERSION != latest:
+            new = Path(self.folder) / cfg.to_uid(version=latest)
+            if new.exists():
+                msg = "Found folder with latest version %s but currently using %s"
+                logger.warning(msg, latest, ConfDict.UID_VERSION)
+        return computed
 
     def uid_folder(self, create: bool = False) -> Path | None:
         """Folder where this task instance is stored"""
@@ -347,9 +338,7 @@ class BaseInfra(pydantic.BaseModel):
         folder = Path(self.folder) / self.uid()
         if not create:
             return folder
-        folder.mkdir(exist_ok=True, parents=True)
-        self._set_permissions(self.folder)
-        self._set_permissions(folder)
+        folder.mkdir(parents=True, exist_ok=True)
         return folder
 
     def iter_cached(self) -> tp.Iterable[pydantic.BaseModel]:
@@ -365,37 +354,24 @@ class BaseInfra(pydantic.BaseModel):
             cfg = ConfDict.from_yaml(fp)
             yield cls(**cfg)
 
-    def _set_permissions(self, path: str | Path | None) -> None:
-        if isinstance(self.permissions, str):
-            if not self.permissions:
-                self.permissions = None
-            elif self.permissions == "a+rwx":
-                self.permissions = 0o777
-            else:
-                raise ValueError(f"No compatibility for permissions {self.permissions}")
-            msg = "infra.permissions set to %s by compatibility mode"
-            logger.warning(msg, self.permissions)
-        if path is not None and self.permissions is not None:
-            try:
-                Path(path).chmod(self.permissions)
-            except Exception as e:
-                msg = f"Failed to set permission to {self.permissions} on '{path}'\n({e})"
-                logger.warning(msg)
-
-    def clone_obj(self, *args: tp.Dict[str, tp.Any], **kwargs: tp.Any) -> tp.Any:
+    def clone_obj(self, *args: dict[str, tp.Any], **kwargs: tp.Any) -> tp.Any:
         """Create a new decorated object by applying a diff config to the underlying object"""
         if args:
             if len(args) > 1:
                 raise ValueError(f"Only one positional argument allowed, got {args}")
             if kwargs:
-                msg = "Provide either args or kwargs, not both, got {args=} {kwargs=}"
+                msg = f"Provide either args or kwargs, not both, got {args=} {kwargs=}"
                 raise ValueError(msg)
             kwargs = args[0]
         cdict = self.config(exclude_defaults=True, uid=False)
         cdict.update(kwargs)
         out = self._obj.model_validate(cdict)
-        _ = self.uid()  # trigger uid computation (to propagate dicriminated status)
-        utils.copy_discriminated_status(self._obj, out)
+        _ = self.uid()  # trigger uid computation (to propagate discriminated status)
+        try:
+            utils.copy_discriminated_status(self._obj, out)
+        except Exception as e:
+            msg = f"Failed to copy discriminated status, cloning may be slow:\n{e!r}"
+            logger.warning(msg)
         return out
 
     def _method_override(self, *args: tp.Any, **kwargs: tp.Any) -> tp.Any:
@@ -435,16 +411,27 @@ class BaseInfra(pydantic.BaseModel):
         return utils.find_models(self._obj, BaseInfra, stop_on_find=True)
 
     def __eq__(self, other: tp.Any) -> bool:
-        # override __eq__ to avoid recursive checks to private fields
         if type(other) is not type(self):
             return False
-        if self.__dict__ == other.__dict__:
-            if (self._infra_method is None and other._infra_method is None) or (
-                self._infra_method.infra_name == other._infra_method.infra_name  # type: ignore
-            ):
-                if type(self._obj) is type(self._obj):
-                    return True
-        return False
+
+        if self.__dict__ != other.__dict__:
+            return False
+
+        # Compare infra methods safely
+        if self._infra_method is None or other._infra_method is None:
+            if self._infra_method is not other._infra_method:
+                return False
+        else:
+            if self._infra_method.infra_name != other._infra_method.infra_name:
+                return False
+
+        # Compare underlying object types (either may be unbound)
+        self_obj = getattr(self, "_obj", None)
+        other_obj = getattr(other, "_obj", None)
+        if type(self_obj) is not type(other_obj):
+            return False
+
+        return True
 
 
 @dataclasses.dataclass
@@ -459,13 +446,12 @@ class BaseInfraMethod:
 
     def __post_init__(self) -> None:
         if self.method.__name__.startswith("__"):
-            raise ValueError("Private methods cannot be overriden")
+            raise ValueError("Private methods cannot be overridden")
         functools.update_wrapper(self, self.method)  # type: ignore
         if isinstance(self.exclude_from_cache_uid, str):
             if not self.exclude_from_cache_uid.startswith("method:"):
                 msg = "exclude_from_cache_uid should be a list/tuple/set, or a string starting with 'method:'"
                 raise TypeError(msg)
-        self.exclude_from_cache_uid = self.exclude_from_cache_uid
         if not isinstance(self.exclude_from_cache_uid, str):
             if not callable(self.exclude_from_cache_uid):
                 self.exclude_from_cache_uid = tuple(self.exclude_from_cache_uid)
@@ -478,7 +464,16 @@ class InfraMethod(BaseInfraMethod):
     default_infra: BaseInfra | None = None  # COMPAT
 
     def __call__(self, obj: pydantic.BaseModel) -> tp.Any:
-        if self.infra_name is None or not self.infra_name:
+        # fast path: return cached result if this InfraMethod already resolved
+        infra_name = self.infra_name
+        if infra_name:
+            infra = getattr(obj, infra_name, None)
+            if infra is not None:
+                state = _fast_state(infra)
+                if state.infra_method is self and state.method_override is not None:
+                    return state.method_override
+        # full dispatch (first call or legacy/override paths)
+        if not infra_name:
             default_infra = getattr(self, "default_infra", None)  # LEGACY
             if default_infra is not None:
                 self.infra_name = default_infra._infra_name
@@ -486,20 +481,21 @@ class InfraMethod(BaseInfraMethod):
             # recheck if infra is available (this may have been skipped for hidden infra)
             _add_name(obj, propagate_defaults=False)
             if self.infra_name is None:
-                self.infra_name = ""  # not found = overriden by another infra instance
+                self.infra_name = ""  # not found = overridden by another infra instance
         infra_name = self.infra_name
         if not infra_name:
-            # bypassing infra as it was overriden
+            # bypassing infra as it was overridden
             return functools.partial(self.method, obj)
         if not isinstance(obj, pydantic.BaseModel):
             raise TypeError("infra can only be added to pydantic.BaseModel")
         # get default
         if infra_name in type(obj).model_fields:
-            default_imethod = type(obj).model_fields[infra_name].default._infra_method
+            default = type(obj).model_fields[infra_name].default
         elif infra_name.startswith("_"):
-            default_imethod = obj.__private_attributes__[infra_name].default._infra_method  # type: ignore
+            default = obj.__private_attributes__[infra_name].default  # type: ignore
         else:
-            raise RuntimeError("Could not find infra named {infra_name!r} on {obj!r}")
+            raise RuntimeError(f"Could not find infra named {infra_name!r} on {obj!r}")
+        default_imethod = default.__pydantic_private__["_infra_method"]
         if default_imethod is None:
             msg = "Overriding infra in child class was not applied to a method"
             raise RuntimeError(msg)
@@ -508,12 +504,16 @@ class InfraMethod(BaseInfraMethod):
             msg = "This should only happen when unpickling config which was modified from legacy to decorator"
             logger.warning(msg)
             return None
-        if not hasattr(infra, "_obj"):
+        if "_obj" not in (infra.__pydantic_private__ or {}):
             infra._obj = obj  # only for legacy to decorator change compatibility
         if default_imethod is not self:
-            # bypassing infra as it was overriden
+            # bypassing infra as it was overridden
             return functools.partial(self.method, obj)
-        return infra._method_override
+        result = infra._method_override
+        state = _fast_state(infra)
+        state.infra_method = self
+        state.method_override = result
+        return result
 
     def check_method_signature(self) -> None:
         sig = inspect.signature(self.method)
@@ -537,7 +537,7 @@ class InfraMethod(BaseInfraMethod):
 class _InfraMethodPickler:
     """Called for pickling with cloudpickle in cases where pickle does not work (local/main)"""
 
-    def __init__(self, cls: tp.Type[InfraMethod], data: tp.Dict[str, tp.Any]) -> None:
+    def __init__(self, cls: type[InfraMethod], data: dict[str, tp.Any]) -> None:
         self.cls = cls
         self.data = data
 

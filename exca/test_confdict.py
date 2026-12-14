@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 import dataclasses
 import decimal
+import doctest
 import fractions
 import glob
 import typing as tp
@@ -50,28 +51,313 @@ def test_simplified_dict_2() -> None:
     assert sub == {"uid": "D1", "sub.uid": "D2"}
 
 
-def test_update_override() -> None:
-    data = ConfDict({"a": 12, "b": 12})
-    data.update({ConfDict.OVERRIDE: True, "d": 13})
-    assert data == {"d": 13}
+def test_override_deprecation() -> None:
+    with pytest.warns(DeprecationWarning, match="ConfDict.ops.REPLACE"):
+        assert ConfDict.OVERRIDE == ConfDict.ops.REPLACE
 
 
 def test_update() -> None:
     data = ConfDict({"a": {"c": 12}, "b": {"c": 12}})
-    data.update(a={ConfDict.OVERRIDE: True, "d": 13}, b={"d": 13})
+    data.update(a={ConfDict.ops.REPLACE: True, "d": 13}, b={"d": 13})
     assert data == {"a": {"d": 13}, "b": {"c": 12, "d": 13}}
     # more complex
     data = ConfDict({"a": {"b": {"c": 12}}})
-    data.update(a={"b": {"d": 12, ConfDict.OVERRIDE: True}})
+    data.update(a={"b": {"d": 12, ConfDict.ops.REPLACE: True}})
     assert data == {"a": {"b": {"d": 12}}}
     # with compressed key
-    data.update(**{"a.b": {"e": 13, ConfDict.OVERRIDE: True}})
+    data.update(**{"a.b": {"e": 13, ConfDict.ops.REPLACE: True}})
     assert data == {"a": {"b": {"e": 13}}}
     # assignment
-    data["a"] = {"c": 1, "b": {"d": 12, ConfDict.OVERRIDE: True}}
+    data["a"] = {"c": 1, "b": {"d": 12, ConfDict.ops.REPLACE: True}}
     assert data == {"a": {"b": {"d": 12}, "c": 1}}
-    data["a.b"] = {"e": 15, ConfDict.OVERRIDE: True}
+    data["a.b"] = {"e": 15, ConfDict.ops.REPLACE: True}
     assert data == {"a": {"b": {"e": 15}, "c": 1}}
+
+
+def test_update_docstring_examples() -> None:
+    parser = doctest.DocTestParser()
+    runner = doctest.DocTestRunner()
+    docstring = ConfDict.update.__doc__
+    assert docstring is not None
+    test = parser.get_doctest(
+        docstring,
+        {"ConfDict": ConfDict},
+        "ConfDict.update",
+        None,
+        0,
+    )
+    result = runner.run(test)
+    assert not result.failed
+
+
+def test_update_delete_and_move() -> None:
+    base = """
+        steps:
+          read.t: read
+          clean.t: clean
+          resample.t: resample
+          pad.t: pad
+        item:
+          name: old
+          size: 1
+        """
+    data = ConfDict.from_yaml(base)
+    patch = ConfDict.from_yaml(
+        f"""
+        steps:
+          clean: {ConfDict.ops.DELETE}
+          project:
+            {ConfDict.ops.AFTER}: read
+            t: project
+          resample:
+            {ConfDict.ops.AFTER}: project
+            frequency: 2
+          pad:
+            {ConfDict.ops.BEFORE}: resample
+          late:
+            {ConfDict.ops.AFTER}: missing
+        """
+    )
+    assert (
+        patch.to_yaml()
+        == f"""steps:
+  clean: {ConfDict.ops.DELETE}
+  project:
+    {ConfDict.ops.AFTER}: read
+    t: project
+  pad: {{}}
+  resample.frequency: 2
+  late.{ConfDict.ops.AFTER}: missing
+"""
+    ), "patch should have resolved eagerly what could be"
+
+    data.update(patch)
+
+    assert (
+        data.to_yaml()
+        == f"""steps:
+  read.t: read
+  project.t: project
+  pad.t: pad
+  resample:
+    t: resample
+    frequency: 2
+  late.{ConfDict.ops.AFTER}: missing
+item:
+  name: old
+  size: 1
+"""
+    )
+    with pytest.raises(ValueError, match="unresolved config"):
+        data.to_uid()
+
+    data.update(
+        {"steps": {"missing": {}, "late": {"t": 1}}, "item.size": np.array([1, 2])}
+    )
+    assert data["item.size"].tolist() == [1, 2], "arrays are not compared to ops"
+    assert list(data["steps"]) == [
+        "read",
+        "project",
+        "pad",
+        "resample",
+        "missing",
+        "late",
+    ]
+    assert data["steps.late"] == {"t": 1}
+
+    grid = ConfDict({"item": [{ConfDict.ops.REPLACE: True, "name": "new"}]})
+    data.update({"item": grid.flat()["item"][0]})
+    assert data["item"] == {"name": "new"}
+    patch = ConfDict({"item": {ConfDict.ops.REPLACE: True, "size": 2}})
+    data["item"].update(patch["item"])
+    assert data["item"] == {"size": 2}, "a child keeps its pending replace"
+    data.update({"item.size": ConfDict.ops.DELETE})
+    assert data["item"] == {}
+
+
+@pytest.mark.parametrize(
+    "layers,expected",
+    [
+        pytest.param(
+            [{"a.x": 1}, {"n": {ConfDict.ops.AFTER: "a"}}],
+            {"a": {"x": 1, "z": 0}, "n": {}, "b": {}, "c": {}},
+            id="move-to-anchor-in-base",
+        ),
+        pytest.param(
+            [{"a.x": 1, "n": {ConfDict.ops.AFTER: "a"}}],
+            {"a": {"x": 1, "z": 0}, "n": {}, "b": {}, "c": {}},
+            id="move-to-anchor-set-in-the-same-layer",
+        ),
+        pytest.param(
+            [{"a.x": 1}, {"a": ConfDict.ops.DELETE}],
+            {"b": {}, "c": {}},
+            id="delete-key-set-by-an-earlier-layer",
+        ),
+        pytest.param(
+            [
+                {"a.x": 1, "c": None},
+                {
+                    "a": {ConfDict.ops.REPLACE: True, "y": 2},
+                    "b": {ConfDict.ops.REPLACE: True, "y": 3},
+                    "c": {ConfDict.ops.REPLACE: True, "y": 4},
+                },
+            ],
+            {"a": {"y": 2}, "b": {"y": 3}, "c": {"y": 4}},
+            id="replace-key-set-earlier-empty-or-non-dict",
+        ),
+        pytest.param(
+            [{"b.x": 1, "b": ConfDict.ops.DELETE}, {"b": {ConfDict.ops.AFTER: "a"}}],
+            {"a": {"x": 0, "z": 0}, "b": {}, "c": {}},
+            id="delete-after-a-dotted-key-then-move",
+        ),
+        pytest.param(
+            [{"a": ConfDict.ops.DELETE}, {"a": {"y": 1}}],
+            {"b": {}, "c": {}, "a": {"y": 1}},
+            id="re-added-after-delete-is-fresh",
+        ),
+        pytest.param(
+            [
+                {"a.x": 1},
+                {"b": {ConfDict.ops.AFTER: "a"}},
+                {"a": {ConfDict.ops.AFTER: "c"}},
+            ],
+            {"b": {}, "c": {}, "a": {"x": 1, "z": 0}},
+            id="ops-apply-in-written-order",
+        ),
+        pytest.param(
+            [{"n": {ConfDict.ops.AFTER: "b"}}, {"b": ConfDict.ops.DELETE}],
+            {"a": {"x": 0, "z": 0}, "n": {}, "c": {}},
+            id="move-written-before-deleting-its-anchor",
+        ),
+        pytest.param(
+            [{"b": ConfDict.ops.DELETE}, {"n": {ConfDict.ops.AFTER: "b"}}],
+            {"a": {"x": 0, "z": 0}, "c": {}, "n": {ConfDict.ops.AFTER: "b"}},
+            id="pending-delete-is-no-anchor",
+        ),
+        pytest.param(
+            [{"n": {ConfDict.ops.AFTER: "m"}}, {"m": {}}],
+            {"a": {"x": 0, "z": 0}, "b": {}, "c": {}, "m": {}, "n": {}},
+            id="pending-move-applies-when-its-anchor-arrives",
+        ),
+        pytest.param(
+            [{"n": {ConfDict.ops.AFTER: "a"}}, {"n": {ConfDict.ops.BEFORE: "a"}}],
+            {"n": {}, "a": {"x": 0, "z": 0}, "b": {}, "c": {}},
+            id="latest-move-wins",
+        ),
+        pytest.param(
+            [{f"b.{ConfDict.ops.AFTER}": "c"}],
+            {"a": {"x": 0, "z": 0}, "c": {}, "b": {}},
+            id="dotted-op-key",
+        ),
+        pytest.param(
+            [{ConfDict.ops.REPLACE: True, "n": {}}],
+            {"n": {}},
+            id="root-replace",
+        ),
+    ],
+)
+def test_update_layers(
+    layers: list[dict[str, tp.Any]], expected: dict[str, tp.Any]
+) -> None:
+    base = {"a": {"x": 0, "z": 0}, "b": {}, "c": {}}
+    one_by_one = ConfDict(base)
+    for layer in layers:
+        one_by_one.update(layer)
+    assert list(one_by_one.items()) == list(expected.items()), "layers one by one"
+    patch = ConfDict()
+    for layer in layers:
+        patch.update(layer)
+    merged = ConfDict(base)
+    merged.update(patch)
+    assert list(merged.items()) == list(expected.items()), "layers merged first"
+
+
+@pytest.mark.parametrize(
+    "convert",
+    [dict, ConfDict.flat, lambda c: ConfDict.from_yaml(c.to_yaml())],
+    ids=["dict", "flat", "yaml"],
+)
+def test_update_converted_patch(convert: tp.Callable[[ConfDict], tp.Any]) -> None:
+    patch = ConfDict(
+        {
+            "b": ConfDict.ops.DELETE,
+            "n": {ConfDict.ops.AFTER: "a"},
+            "c": {ConfDict.ops.REPLACE: True, "y": 1},
+        }
+    )
+    base = ConfDict({"a": {}, "b": {}, "c": {"x": 0}})
+    base.update(convert(patch))
+    assert list(base.items()) == [("a", {}), ("n", {}), ("c", {"y": 1})]
+
+
+def test_update_after_pop() -> None:
+    patch = ConfDict({"a.x": 1, "n": {ConfDict.ops.AFTER: "a"}})
+    patch.pop("a")
+    patch.pop("n")
+    patch["n"] = {}
+    cfg = ConfDict({"a": {"x": 0}, "b": {}})
+    cfg.update(patch)
+    expected = [("a", {"x": 0}), ("b", {}), ("n", {})]
+    # debatable: pop could act like =delete= instead
+    assert list(cfg.items()) == expected, "pop forgets the key and its ops"
+
+
+def test_setdefault() -> None:
+    patch = ConfDict({"a.x": 1, "d": ConfDict.ops.DELETE})
+    assert patch.setdefault("a.x", 2) == 1, "existing dotted key kept"
+    patch.setdefault("b.y", 2)
+    # debatable: a pending delete could count as absent instead
+    assert patch.setdefault("d", {}) == ConfDict.ops.DELETE, "tombstone counts as set"
+    cfg = ConfDict({"a": {}, "b": {}, "d": {}})
+    cfg.update(patch)
+    assert cfg == {"a": {"x": 1}, "b": {"y": 2}}, "dotted keys split, not 'b.y'"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"missing": ConfDict.ops.DELETE},
+        {"item": {ConfDict.ops.REPLACE: True, "name": "new"}},
+        {"item": {ConfDict.ops.BEFORE: "anchor"}},
+        {"item": {ConfDict.ops.AFTER: "anchor"}},
+    ],
+)
+def test_to_uid_rejects_unresolved_ops(data: dict[str, tp.Any]) -> None:
+    with pytest.raises(ValueError, match="unresolved config"):
+        ConfDict(data).to_uid()
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"steps": {"a": {ConfDict.ops.BEFORE: "b", ConfDict.ops.AFTER: "b"}}},
+        {"steps": {"a": {ConfDict.ops.AFTER: "a"}}},
+        {"steps": {"a": ConfDict.ops.REPLACE}},
+        {"steps": {"a": ConfDict.ops.BEFORE}},
+        {"steps": {"a": ConfDict.ops.AFTER}},
+        {"steps": {"=unknown=": "a"}},
+        {"steps": {"a": "=unknown="}},
+    ],
+)
+def test_update_op_errors(update: dict[str, tp.Any]) -> None:
+    data = ConfDict({"steps": {"a": {}, "b": {}}})
+    with pytest.raises(ValueError):
+        data.update(update)
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"steps": {"missing": "=unknown="}},
+        {"steps": {"=unknown=": "a"}},
+    ],
+)
+def test_update_op_error_does_not_mutate(update: dict[str, tp.Any]) -> None:
+    data = ConfDict({"steps": {"a": {}, "b": {}}})
+    before = data.to_yaml()
+    with pytest.raises(ValueError):
+        data.update(update)
+    assert data.to_yaml() == before
 
 
 @pytest.mark.parametrize(
@@ -106,10 +392,16 @@ def test_get_on_list() -> None:
     assert data["a.1.b"] == 13
 
 
+def test_copy() -> None:
+    data = ConfDict({"a": 12})
+    copied = data.copy()
+    assert isinstance(copied, ConfDict)
+
+
 def test_del() -> None:
     data = ConfDict({"a": 1, "b": {"c": {"e": 12}, "d": 13}})
     del data["b.c.e"]
-    assert data == {"a": 1, "b": {"d": 13}}
+    assert data == {"a": 1, "b": {"c": {}, "d": 13}}
     del data["b"]
     assert data == {"a": 1}
 
@@ -118,12 +410,11 @@ def test_pop_get() -> None:
     data = ConfDict({"a": 1, "b": {"c": {"e": 12}, "d": 13}})
     assert "b.c.e" in data
     data.pop("b.c.e")
-    assert data == {"a": 1, "b": {"d": 13}}
+    assert data == {"a": 1, "b": {"c": {}, "d": 13}}
     with pytest.raises(KeyError):
         data.pop("a.x")
     assert data.pop("a.x", 12) == 12
     assert data.get("a.d") is None
-    assert data.get("b.c") is None
     assert data.get("b.d") == 13
     assert data.pop("b.d") == 13
 
@@ -283,6 +574,29 @@ def test_dict_hash() -> None:
     maker2 = confdict.UidMaker({"x": 1.2, "z": ("z", 12.0)}, version=3)
     assert maker1.hash != maker2.hash
     assert maker1.hash == "dict:{x=float:461168601842738689,y=seq:(str:z,int:12)}"
+
+
+def test_uid_ordering_rules() -> None:
+    cfg = ConfDict.from_yaml("a: 1\nb: 2\n")
+    reversed_cfg = ConfDict.from_yaml("b: 2\na: 1\n")
+    ordered = OrderedDict([("a", 1), ("b", 2)])
+    reversed_ordered = OrderedDict([("b", 2), ("a", 1)])
+
+    assert cfg.to_yaml() != reversed_cfg.to_yaml()
+    assert cfg.to_uid() == reversed_cfg.to_uid()
+    assert (
+        confdict.UidMaker(ordered).format()
+        != confdict.UidMaker(reversed_ordered).format()
+    )
+
+
+def test_update_preserves_ordered_dict_uid_order() -> None:
+    cfg = ConfDict({"x": OrderedDict((name, {"value": name}) for name in ("a", "b"))})
+    uid = cfg.to_uid()
+    cfg.update({"x": {"b": {ConfDict.ops.BEFORE: "a"}}})
+    assert isinstance(cfg["x"], OrderedDict)
+    assert list(cfg["x"]) == ["b", "a"]
+    assert cfg.to_uid() != uid
 
 
 def test_set_hash() -> None:

@@ -65,8 +65,8 @@ def test_max_pickle_size(tmp_path: Path) -> None:
 def test_task_infra_keep_in_ram() -> None:
     whatever = Whatever(param1=13, infra1={"keep_in_ram": True})  # type: ignore
     assert whatever.process() == 26
-    assert whatever.infra1._cache == 26  # type: ignore
-    whatever.infra1._cache = 13  # type: ignore
+    assert whatever.infra1._state.cache == 26  # type: ignore
+    whatever.infra1._state.cache = 13  # type: ignore
     assert whatever.process() == 13, "Should be using cache"
 
 
@@ -163,11 +163,18 @@ def test_task_error(tmp_path: Path, use_infra: bool) -> None:
     assert what.infra1.status() == expected
 
 
-def test_task_infra_batch_repeated_config() -> None:
-    whatever = Whatever()
+def test_task_infra_batch_repeated_config(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    infra: tp.Any = {"folder": tmp_path, "cluster": "debug"}
+    whatever = Whatever(infra1=infra)
     with pytest.raises(ValueError):
         with whatever.infra1.job_array() as tasks:
             tasks.extend([whatever.infra1.clone_obj({"param1": x % 2}) for x in range(3)])
+    # if allowed, only 2 tasks should be computed
+    with whatever.infra1.job_array(allow_repeated_tasks=True) as tasks:
+        tasks.extend([whatever.infra1.clone_obj({"param1": x % 2}) for x in range(3)])
+    assert "Submitted 2 jobs" in caplog.messages[-1]
 
 
 def test_task_clone() -> None:
@@ -217,11 +224,11 @@ def test_instance_pickling() -> None:
 def test_infra_pickling_with_ram_cache() -> None:
     whatever = Whatever(param1=13, infra1={"keep_in_ram": True})  # type: ignore
     out = whatever.process()
-    assert whatever.infra1._cache == out
+    assert whatever.infra1._state.cache == out
     string = pickle.dumps(whatever)
-    assert whatever.infra1._cache == out
+    assert whatever.infra1._state.cache == out
     bis = pickle.loads(string)
-    assert isinstance(bis.infra1._cache, base.Sentinel)
+    assert isinstance(bis.infra1._state.cache, base.Sentinel)
 
 
 def test_local_job() -> None:
@@ -311,7 +318,7 @@ def test_inside_job(tmp_path: Path) -> None:
     assert injob.process() == 12
     assert injob.infra.status() == "completed"
     fp = tmp_path / "symlink.log"
-    assert "Hello symlink world" in fp.read_text()
+    assert "Hello symlink world" in fp.read_text("utf8")
     # check find slurm job while we are at it
     job = helpers.find_slurm_job(job_id=injob.infra.job().job_id, folder=tmp_path)
     assert job is not None
@@ -384,19 +391,19 @@ def test_mode_with_array(tmp_path: Path) -> None:
     params = {"infra.cluster": "local", "infra.mode": "force"}
     with cfg.infra.job_array() as tasks:
         tasks.extend([c.infra.clone_obj(params) for c in cfgs])
-        # t.infra.mode is actually unecessary cos using cfg.infra.mode
+        # t.infra.mode is actually unnecessary cos using cfg.infra.mode
         assert all(t.infra.mode == "force" for t in tasks)
     out2 = [c.process() for c in tasks]
     for a1, a2 in zip(out, out2):
         assert a1.shape == a2.shape
         with pytest.raises(AssertionError):
             np.testing.assert_array_equal(a1, a2, err_msg="Failed to force recompute")
-    assert all(
-        t.infra._effective_mode == "cached" for t in tasks
-    ), "mode should revert to cached"
-    assert (
-        cfg.infra._effective_mode == "cached"
-    ), "mode of submission task should revert to cached"
+    assert all(t.infra._effective_mode == "cached" for t in tasks), (
+        "mode should revert to cached"
+    )
+    assert cfg.infra._effective_mode == "cached", (
+        "mode of submission task should revert to cached"
+    )
 
 
 def test_extra_forbid(tmp_path: Path) -> None:
@@ -428,15 +435,10 @@ def test_changing_defaults(tmp_path: Path) -> None:
         _ = whenever.process()
 
 
-def test_permissions(tmp_path: Path) -> None:
-    infra = Whatever(infra1={"permissions": "a+rwx"}).infra1  # type: ignore
-    fp = tmp_path / "test" / "whatever" / "text.txt"
-    fp.parent.mkdir(parents=True)
-    fp.touch()
-    before = fp.stat().st_mode
-    infra._set_permissions(fp)
-    after = fp.stat().st_mode
-    assert after > before
+def test_version_rejects_escape(tmp_path: Path) -> None:
+    infra: tp.Any = {"folder": tmp_path / "cache", "version": "x/../../escape"}
+    with pytest.raises(ValueError, match="must not contain"):
+        Whatever(param1=13, infra1=infra)
 
 
 class D2(pydantic.BaseModel):
@@ -496,7 +498,7 @@ def test_conda_env(tmp_path: Path) -> None:
 @contextlib.contextmanager
 def tmp_autoreload_change() -> tp.Iterator[None]:
     fp = Path(test_compat.__file__)
-    content = fp.read_text()
+    content = fp.read_text("utf8")
     part = "return 2 * self.param"
     if part not in content:
         raise ValueError(f"{part!r} not in {fp}")

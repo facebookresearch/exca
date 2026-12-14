@@ -45,7 +45,7 @@ Pydantic hierarchical configuration and discriminated unions allows for modulari
 
 `TaskInfra` must be applied to a method with no parameter (except `self`). It links 1 computation to 1 job and therefore provides easy tools for accessing the job stdout/stderr/status etc.
 
-`MapInfra` on the other hand must be applied to a method with 1 parameter (in addition to `self`) which must be a `m`-sized iterator/sequence of items. It requires stating how to provide a unique uid for each item (throught the `item_uid` function, and it maps `m` computation (1 for each item) to `n <= m` jobs, packing several computations together. Because of this non-bijective mapping, there is no support for checking jobs stderr/stdout/status.
+`MapInfra` on the other hand must be applied to a method with 1 parameter (in addition to `self`) which must be a `m`-sized iterator/sequence of items. It requires stating how to provide a unique uid for each item (through the `item_uid` function, and it maps `m` computation (1 for each item) to `n <= m` jobs, packing several computations together. Because of this non-bijective mapping, there is no support for checking jobs stderr/stdout/status.
 
 
 ## uid computation
@@ -54,7 +54,7 @@ A unique id, the `uid`, is computed for each pydantic model/each config based on
 - which are non-defaults
 - which are not excluded through the `_exclude_from_cls_uid` class attribute list/tuple 
   (or class method returning a list/tuple). This allows removing parameters which do not impact 
-  the result (eg: number of workers, device, ect...). 
+  the result (eg: number of workers, device, etc...). 
 
 *Note*: `infra` objects have all their parameters excluded except `version` as the parameters affects how the computation
 is performed but not the result
@@ -65,7 +65,7 @@ to post-process the cached computation). This is done by specifying `exclude_fro
 `infra.apply` method. This cache uid is used as storage folder name for the cache.
 Exclusion can be specified as a list/tuple of field, or as a method, or as the name of a method 
 (with format `method:<method_name>`). Notice that when subclassing, if you specified the exclusion
-as a function, the original function will be used (not the new function if it was overriden), 
+as a function, the original function will be used (not the new function if it was overridden), 
 if you want to use the new one, then you should specify the method through its name.
 
 See more in the [example](howto-efficient-caching) from the how-to guide.
@@ -120,41 +120,39 @@ Cache folders are created as `<full_module_import_name>.<class_name>.<method_nam
 Eg: `mypackage.mymodule.TutorialTask.process,1/param=13-fbfu2iow`
 
 Under the hood, data are stored using the `CacheDict` class (see [API here](exca.cachedict.CacheDict)).
-This class has a `dict`-like interface (`keys`, `items`, `values`, `__getitem__`, `__contains__`), the difference is that the data can be stored to/loaded from disk automatically,  and `__setitem__` works through a context manager to be more efficient.
-The class is initialized with 2 parameters:
-- the storage folder, if present the data will be stored to disk in the folder, or reloaded from disk
-- `keep_in_ram` flag, if `True` the data will be cached in RAM when stored/reloaded, for faster access
-- `cache_type` the type of caching to use (eg: cache as pickles, or independent npy files, or one large npy file)
+This class has a `dict`-like interface (`keys`, `items`, `values`, `__getitem__`, `__contains__`), the difference is that the data can be stored to/loaded from disk automatically, and `__setitem__` works through a write context manager for efficiency.
+The class is initialized with these parameters:
+- the storage folder — if present, data will be stored to/loaded from disk
+- `keep_in_ram` flag — if `True`, data is cached in RAM for faster access
+- `cache_type` — the serialization handler to use (e.g. `"MemmapArray"`, `"PandasDataFrame"`); auto-detected if omitted
 
+For details on the serialization system and how to write custom handlers, see [Serialization](serialization.md).
+
+Files follow the process umask. For a cache shared between users, call `exca.utils.setup_shared_folder(folder)` once on its root before launching jobs. If default ACLs are unavailable, the function warns and writers must run with `umask 002`.
 
 **Example**
 ```python fixture:tmp_path
 import numpy as np
 from exca import cachedict
-# create a cache dict (specialized for numpy arrays)
 cache = cachedict.CacheDict(folder=tmp_path, keep_in_ram=True)
 
 # the dictionary is empty:
 assert not cache
 
-# add a value into the cache
+# writes and deletions require a context manager for efficiency with multiple writes
 x = np.random.rand(2, 12)
-with cache.writer() as writer:
-    # cache dict needs a writer context to 
-    # be more efficient in case of multiple writes 
-    writer["blublu"] = x
+with cache.write():
+    cache["blublu"] = x
 assert "blublu" in cache
-# the value is now available
 np.testing.assert_almost_equal(cache["blublu"], x)
 assert set(cache.keys()) == {"blublu"}
 
-# create a new dict instance with same cache folder
+# a new instance with the same folder sees the cached data
 cache2 = cachedict.CacheDict(folder=tmp_path)
-# the data is still available (loading from cache folder)
 assert set(cache2.keys()) == {"blublu"}
 ```
 
-In practice, at write time, each thread/process independently creates an `*-info.jsonl` file in which each line is a json providing the key in the dictionaray, and information on how to read the data corresponding to this key.
+At write time, each thread/process independently creates an `*-info.jsonl` file in which each line is a JSON object providing the key and information on how to read the corresponding data.
 
-`CacheDict` is designed for use within an infra and may be sub-optimal for other use cases (eg: repeated checks to `__contains__` can repeatedly reload the keys from the file system if the key is not already present, to make sure nothing new was added through another thread/process, which can be inefficient).
+`CacheDict` is designed for use within an infra and may be sub-optimal for other use cases (e.g. repeated `__contains__` checks can reload keys from the filesystem to account for writes from other threads/processes).
 

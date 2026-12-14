@@ -11,19 +11,23 @@ import inspect
 import itertools
 import logging
 import os
-import pickle
 import typing as tp
-import uuid
 from concurrent import futures
 from pathlib import Path
 
 import numpy as np
 import pydantic
-import submitit
-from submitit.core import utils
 
-from . import base, slurm
-from .cachedict import CacheDict
+from . import base, slurm, utils
+from .cachedict import CacheDict, inflight
+
+
+@dataclasses.dataclass
+class _MapInfraState(base._BaseInfraState):
+    cache_dict: "CacheDict[tp.Any] | None" = None
+    infra_method: "MapInfraMethod | None" = None  # type: ignore[assignment]
+    recomputed: set[str] = dataclasses.field(default_factory=set)
+
 
 MapFunc = tp.Callable[[tp.Sequence[tp.Any]], tp.Iterator[tp.Any]]
 X = tp.TypeVar("X")
@@ -63,71 +67,6 @@ class CachedMethod:
 
     def __call__(self, items: tp.Sequence[tp.Any]) -> tp.Iterator[tp.Any]:
         return self.infra._method_override(items)
-
-
-class JobChecker:
-    """Keeps a record of running jobs in a folder
-    and enables waiting for them to complete.
-    """
-
-    def __init__(self, folder: Path | str) -> None:
-        basefolder = utils.JobPaths.get_first_id_independent_folder(folder)
-        self.folder = basefolder / "running-jobs"
-
-    def add(self, jobs: tp.Iterable[tp.Any]) -> None:
-        """Add jobs to the list of running jobs"""
-        self.folder.mkdir(exist_ok=True, parents=True)
-        for job in jobs:
-            if not job.done():
-                job_path = self.folder / (uuid.uuid4().hex[:8] + ".pkl")
-                with job_path.open("wb") as f:
-                    pickle.dump(job, f)
-
-    def wait(self) -> bool:
-        """Wait for completion of running jobs"""
-        waited = False
-        for fp in self.folder.glob("*.pkl"):
-            try:  # avoid concurrency issues with deleted items
-                with fp.open("rb") as f:
-                    job: tp.Any = pickle.load(f)
-            except Exception:  # pylint: disable=broad-except
-                continue
-            if not job.done():
-                msg = "Waiting for completion of pre-existing map job: %s\nin '%s'"
-                logger.info(msg, job, self.folder)
-                job.wait()
-                waited = True
-            # delete the file as it is not needed anymore
-            fp.unlink(missing_ok=True)
-        if waited:
-            logger.info("Waiting is over")
-        return waited
-
-
-def to_chunks(
-    items: tp.List[X], *, max_chunks: int | None, min_items_per_chunk: int = 1
-) -> tp.Iterator[tp.List[X]]:
-    """Split a list of items into several smaller list of items
-
-    Parameters
-    ----------
-    max_chunks: optional int
-        maximum number of chunks to create
-    min_items_per_chunk: int
-        minimum number of items per chunk
-
-    Yields
-    ------
-    list of items
-    """
-    splits = min(
-        len(items) if max_chunks is None else max_chunks,
-        int(np.ceil(len(items) / min_items_per_chunk)),
-    )
-    items_per_chunk = int(np.ceil(len(items) / splits))
-    for k in range(splits):
-        # select a batch/chunk of samples_per_job items to send to a job
-        yield items[k * items_per_chunk : (k + 1) * items_per_chunk]
 
 
 class MapInfra(base.BaseInfra, slurm.SubmititMixin):
@@ -179,9 +118,11 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
     keep_in_ram: bool = True
     # job configuration
     max_jobs: int | None = 128
-    min_samples_per_job: int = 2048
+    min_samples_per_job: int = 1
     forbid_single_item_computation: bool = False  # for local/slurm/auto
-    cluster: tp.Literal[None, "auto", "local", "slurm", "debug", "threadpool", "processpool"] = None  # type: ignore
+    cluster: tp.Literal[
+        None, "auto", "local", "slurm", "debug", "threadpool", "processpool"
+    ] = None  # type: ignore
     # mode among:
     # - cached: cache is returned if available (error or not),
     #           otherwise computed (and cached)
@@ -190,9 +131,8 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
     mode: Mode = "cached"
 
     # internals
-    _recomputed: tp.Set[str] = set()  # for mode="force"
-    _cache_dict: CacheDict[tp.Any] = pydantic.PrivateAttr()
-    _infra_method: tp.Optional["MapInfraMethod"] = pydantic.PrivateAttr(None)
+    _state: _MapInfraState = pydantic.PrivateAttr(default_factory=_MapInfraState)  # type: ignore[assignment]
+    _infra_method: "MapInfraMethod | None" = pydantic.PrivateAttr(None)
 
     def model_post_init(self, log__: tp.Any) -> None:
         super().model_post_init(log__)
@@ -200,11 +140,6 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
             parent = Path(self.folder).parent
             if not parent.exists():
                 raise ValueError(f"Infra folder parent {parent} needs to exist")
-
-    def __getstate__(self) -> tp.Dict[str, tp.Any]:
-        out = super().__getstate__()
-        out["__pydantic_private__"].pop("_cache_dict", None)
-        return out
 
     @property
     def item_uid(self) -> tp.Callable[[tp.Any], str]:
@@ -224,28 +159,35 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
 
     @property
     def cache_dict(self) -> CacheDict[tp.Any]:
-        if not hasattr(self, "_cache_dict"):
-            imethod = self._infra_method
-            if imethod is None:
-                raise RuntimeError(f"Infra was not applied: {self!r}")
-            cache_type = imethod.cache_type
-            cache_path = self.uid_folder(create=True)
-            if isinstance(self.permissions, str):
-                self._set_permissions(None)
-            if isinstance(self.permissions, str):
-                raise RuntimeError("infra.permissions should have been an integer")
-            self._cache_dict = CacheDict(
-                folder=cache_path,
-                keep_in_ram=self.keep_in_ram,
-                cache_type=cache_type,
-            )
-        return self._cache_dict
+        state: _MapInfraState = base._fast_state(self)  # type: ignore[assignment]
+        if state.cache_dict is not None:
+            return state.cache_dict
+        imethod = self._infra_method
+        if imethod is None:
+            raise RuntimeError(f"Infra was not applied: {self!r}")
+        cache_type = imethod.cache_type
+        cache_path = self.uid_folder(create=True)
+        cd: CacheDict[tp.Any] = CacheDict(
+            folder=cache_path,
+            keep_in_ram=self.keep_in_ram,
+            cache_type=cache_type,
+        )
+        state.cache_dict = cd
+        return cd
+
+    def _inflight_registry(self) -> inflight.InflightRegistry | None:
+        """Create an InflightRegistry for the current cache folder, or None."""
+        cache_folder = self.uid_folder()
+        if cache_folder is None:
+            return None
+        return inflight.InflightRegistry(cache_folder)
 
     # pylint: disable=unused-argument
     def apply(
         self,
         *,
         item_uid: tp.Callable[[tp.Any], str],
+        item_uid_max_length: int | None = 256,
         exclude_from_cache_uid: tp.Iterable[str] | base.ExcludeCallable = (),
         cache_type: str | None = None,
     ) -> tp.Callable[[C], C]:
@@ -258,21 +200,14 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
             of a type X, and yielding one output of a type Y for each input item.
         item_uid: callable from item to str
             function returning a uid from the item of a map
+        item_uid_max_length: int or None
+            maximum length of the item_uid output before it gets shortened for efficiency
+            (as all uids need to be read at first call). Use None to deactivate shortening.
         exclude_from_cache_uid: iterable of str / method / method name
             fields that must be removed from the uid of the cache (in addition to
             the ones already removed from the class uid)
         cache_type: str
-            name of the cache class to use (inferred by default)
-            this can for instance be used to enforce eg a memmap instead of loading arrays
-            The available options include:
-            - :code:`NumpyArray`:  stores numpy arrays as npy files (default for np.ndarray)
-            - :code:`NumpyMemmapArray`: similar to NumpyArray but reloads arrays as memmaps
-            - :code:`MemmapArrayFile`: stores multiple np.ndarray into a unique memmap file
-              (strongly adviced in case of many arrays)
-            - :code:`PandasDataFrame`: stores pandas dataframes as csv (default for dataframes)
-            - :code:`ParquetPandasDataFrame`: stores pandas dataframes as parquet files
-            - :code:`TorchTensor`: stores torch.Tensor as .pt file (default for tensors)
-            - :code:`Pickle`: stores object as pickle file (fallback default)
+            serialization handler passed to :class:`CacheDict`
 
         Usage
         -----
@@ -284,8 +219,13 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
         #     [tp.Callable[[pydantic.BaseModel, tp.Sequence[X]], tp.Iterator[Y]]],
         #     tp.Callable[[tp.Sequence[X]], tp.Iterator[Y]],
         # ]:
-        params = locals()
+        params = dict(locals())
         params.pop("self")
+        max_length = params.pop("item_uid_max_length")
+        if max_length is not None:
+            params["item_uid"] = utils.ShortItemUid(
+                params["item_uid"], max_length=max_length
+            )
         if self._infra_method is not None:
             raise RuntimeError(f"Infra was already applied: {self._infra_method}")
 
@@ -298,13 +238,16 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
 
         return applier
 
-    def _find_missing(self, items: tp.Dict[str, tp.Any]) -> tp.Dict[str, tp.Any]:
+    def _find_missing(self, items: dict[str, tp.Any]) -> dict[str, tp.Any]:
         missing = items
+        state: _MapInfraState = base._fast_state(self)  # type: ignore[assignment]
         # deduplicate and check in cache
-        cache: tp.Dict[str, tp.Any] = {}
+        cache: dict[str, tp.Any] = {}
         try:
-            # triggers folder creation if folder available
-            cache = self.cache_dict  # type: ignore
+            cd = state.cache_dict
+            if cd is None:
+                cd = self.cache_dict
+            cache = cd  # type: ignore
         except ValueError:
             pass  # no caching
         else:
@@ -313,33 +256,23 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
             with cache.frozen_cache_folder():
                 # context: avoid reloading info files for each missing __contain__ check
                 missing = {k: item for k, item in missing.items() if k not in cache}
-        self._check_configs(write=True)  # if there is a cache, check config or write it
-        if not hasattr(self, "mode"):  # compatibility
-            self.mode = "cached"
+        if not state.checked_configs:
+            self._check_configs(write=True)
         if self.mode == "force":
-            # remove any item already computed, but not items being computed
-            # in another process (waited for by JobChecker)
-            # will not be removed
-            to_remove = set(items) - set(missing) - self._recomputed
-            if to_remove:
+            to_remove = set(items) - set(missing) - state.recomputed
+            if to_remove and isinstance(cache, CacheDict):
                 msg = "Clearing %s items for %s (infra.mode=%s)"
                 logger.warning(msg, len(to_remove), self.uid(), self.mode)
-                for uid in to_remove:
-                    del cache[uid]
-            missing = {x: y for x, y in items.items() if x not in self._recomputed}
+                with cache.write():
+                    for uid in to_remove:
+                        del cache[uid]
+            missing = {x: y for x, y in items.items() if x not in state.recomputed}
             if isinstance(cache, CacheDict):
                 # dont record computed items if no cache
-                self._recomputed |= set(missing)
+                state.recomputed |= set(missing)
         if missing:
             if self.mode == "read-only":
                 raise RuntimeError(f"{self.mode=} but found {len(missing)} missing items")
-            executor: submitit.Executor | None = self.executor()
-            if executor is not None:  # wait for items being computed
-                jcheck = JobChecker(folder=executor.folder)
-                jcheck.wait()
-                # update cache dict and recheck as actual checking for keys updates the dict
-                keys = set(self.cache_dict)  # update cache dict
-                missing = {k: item for k, item in missing.items() if k not in keys}
         if len(items) == len(missing) == 1 and self.forbid_single_item_computation:
             key, item = next(iter(missing.items()))
             raise RuntimeError(
@@ -350,10 +283,31 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
             )
         return missing
 
+    def _recheck_after_wait(
+        self, missing: list[tuple[str, tp.Any]], claim: inflight.InflightClaim
+    ) -> list[tuple[str, tp.Any]]:
+        """Drop items another worker finished (or that we did not claim) while
+        we were blocked in ``inflight_session``, and log what changed."""
+        claimed_set = set(claim.uids)
+        n_before = len(missing)
+        if self.folder is not None:
+            keys = set(self.cache_dict)
+            missing = [
+                (k, item) for k, item in missing if k in claimed_set and k not in keys
+            ]
+        else:
+            missing = [(k, item) for k, item in missing if k in claimed_set]
+        inflight.after_wait_log(self.uid(), n_before, len(missing))
+        return missing
+
     def _method_override(self, *args: tp.Any, **kwargs: tp.Any) -> tp.Iterator[tp.Any]:
         """This method replaces the decorated method"""
         # validate parameters
-        imethod = self._infra_method
+        state: _MapInfraState = base._fast_state(self)  # type: ignore[assignment]
+        imethod = state.infra_method
+        if imethod is None:
+            imethod = self._infra_method  # one-time __getattr__ hit
+            state.infra_method = imethod
         if imethod is None:
             raise RuntimeError(f"Infra was not applied: {self!r}")
         if len(args) + len(kwargs) != 1:
@@ -384,41 +338,61 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
                 raise RuntimeError(f"Executor is None for {self.cluster!r}")
             # avoid processing same files at same time if several jobs overlap
             np.random.shuffle(missing)
-            # run on cluster
-            jobs = []
-            chunks = list(
-                to_chunks(
-                    [ki[1] for ki in missing],
-                    max_chunks=self.max_jobs,
-                    min_items_per_chunk=self.min_samples_per_job,
-                )
-            )
-            executor.update_parameters(slurm_array_parallelism=len(chunks))
-            with self._work_env(), executor.batch():  # submitit>=1.4.6
-                for chunk in chunks:
-                    # select a batch/chunk of samples_per_job items to send to a job
-                    j = executor.submit(self._call_and_store, chunk, use_cache_dict=True)
-                    jobs.append(j)
-            jcheck = JobChecker(folder=executor.folder)
-            jcheck.add(jobs)
-            # pylint: disable=expression-not-assigned
-            uid = self.uid()
-            msg = "Sent %s samples for %s into %s jobs on cluster '%s' (eg: %s)"
-            logger.info(
-                msg, len(missing), uid, len(jobs), executor.cluster, jobs[0].job_id
-            )
-            [j.result() for j in jobs]  # wait for processing to complete
-            logger.info("Finished processing %s samples for %s", len(missing), uid)
-            folder = self.uid_folder()
-            if folder is not None:
-                os.utime(folder)  # make sure the modified time is updated
+            reg = self._inflight_registry()
+            with inflight.inflight_session(reg, [k for k, _ in missing]) as claim:
+                missing = self._recheck_after_wait(missing, claim)
+                if missing:
+                    jobs: list[tp.Any] = []
+                    uid_item_chunks = list(
+                        utils.to_chunks(
+                            missing,
+                            max_chunks=self.max_jobs,
+                            min_items_per_chunk=self.min_samples_per_job,
+                        )
+                    )
+                    executor.update_parameters(
+                        slurm_array_parallelism=len(uid_item_chunks)
+                    )
+                    with self._work_env(), executor.batch():  # submitit>=1.4.6
+                        for chunk in uid_item_chunks:
+                            j = executor.submit(
+                                self._call_and_store,
+                                [item for _, item in chunk],
+                                use_cache_dict=True,
+                            )
+                            jobs.append(j)
+                    for chunk, j in zip(uid_item_chunks, jobs):
+                        live = inflight.submitit_liveness(j)
+                        claim.record_liveness(live, [uid for uid, _ in chunk])
+                    # pylint: disable=expression-not-assigned
+                    uid = self.uid()
+                    msg = "Sent %s samples for %s into %s jobs on cluster '%s' (eg: %s)"
+                    logger.info(
+                        msg,
+                        len(missing),
+                        uid,
+                        len(jobs),
+                        executor.cluster,
+                        jobs[0].job_id,
+                    )
+                    [j.result() for j in jobs]  # wait for processing to complete
+                    logger.info(
+                        "Finished processing %s samples for %s", len(missing), uid
+                    )
+                    folder = self.uid_folder()
+                    if folder is not None:
+                        utils.best_effort_utime(folder)
+        cache_dict = self.cache_dict
         msg = "Recovering %s items for %s from %s"
-        # using factory because uid is too slow for here
-        logger.debug(msg, len(items), self._factory(), self.cache_dict)
-        return (self.cache_dict[k] for k, _ in uid_items)
+        logger.debug(msg, len(uid_items), self._factory(), cache_dict)
+        return (cache_dict[k] for k, _ in uid_items)
 
     def _method_override_futures(self, items: tp.Sequence[tp.Any]) -> tp.Iterator[tp.Any]:
-        imethod = self._infra_method
+        state: _MapInfraState = base._fast_state(self)  # type: ignore[assignment]
+        imethod = state.infra_method
+        if imethod is None:
+            imethod = self._infra_method  # one-time __getattr__ hit
+            state.infra_method = imethod
         if imethod is None:
             raise RuntimeError(f"Infra was not applied: {self!r}")
         uid_func = imethod.item_uid  # type: ignore
@@ -433,59 +407,55 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
                 pool = None
             # avoid processing same files at same time if several jobs overlap
             np.random.shuffle(missing)
-            if pool is None:
-                # run locally
-                msg = "Computing %s missing items"
-                logger.debug(msg, len(missing))
-                cached = self.folder is not None
-                out = self._call_and_store(
-                    [ki[1] for ki in missing], use_cache_dict=cached
-                )
-            elif pool not in ("processpool", "threadpool"):
-                raise RuntimeError(f"Unexpected pool {pool!r}")
-            else:
-                ExecutorCls = (
-                    futures.ThreadPoolExecutor
-                    if pool == "threadpool"
-                    else futures.ProcessPoolExecutor
-                )
-                jobs = []
-                max_workers = self.max_jobs
-                if max_workers is not None:
-                    max_workers = min(len(missing), max_workers)
-                with ExecutorCls(max_workers=max_workers) as ex:
-                    # split in a manageable number of chunks
-                    mitems = [ki[1] for ki in missing]
-                    max_workers = ex._max_workers  # type: ignore
-                    chunks = to_chunks(mitems, max_chunks=3 * max_workers)  # type: ignore
-                    for chunk in chunks:
-                        j = ex.submit(
-                            self._call_and_store,
-                            chunk,
-                            use_cache_dict=self.folder is not None,
-                        )
-                        jobs.append(j)
-                    uid = self.uid()
-                    msg = "Sent %s items for %s into a %s"
-                    logger.info(msg, len(missing), uid, pool)
-                    iterator = _set_tqdm(futures.as_completed(jobs), total=len(jobs))
-                    for job in iterator:
-                        out.update(job.result())  # raise asap
-                logger.info("Finished processing %s items for %s", len(missing), uid)
-            folder = self.uid_folder()
-            if folder is not None:
-                os.utime(folder)  # make sure the modified time is updated
+            reg = self._inflight_registry()
+            with inflight.inflight_session(reg, [k for k, _ in missing]) as claim:
+                missing = self._recheck_after_wait(missing, claim)
+                if pool is None and missing:
+                    msg = "Computing %s missing items"
+                    logger.debug(msg, len(missing))
+                    cached = self.folder is not None
+                    out = self._call_and_store(
+                        [ki[1] for ki in missing], use_cache_dict=cached
+                    )
+                elif missing:
+                    if pool not in ("processpool", "threadpool"):
+                        raise RuntimeError(f"Unexpected pool {pool!r}")
+                    jobs: list[futures.Future[tp.Any]] = []
+                    cpus = max(1, (os.cpu_count() or 1) - 1)
+                    max_workers = min(len(missing), cpus)
+                    if self.max_jobs is not None:
+                        max_workers = min(max_workers, self.max_jobs)
+                    with utils.make_pool_executor(pool, max_workers) as ex:
+                        mitems = [ki[1] for ki in missing]
+                        chunks = utils.to_chunks(mitems, max_chunks=3 * max_workers)
+                        for chunk in chunks:
+                            j = ex.submit(
+                                self._call_and_store,
+                                chunk,
+                                use_cache_dict=self.folder is not None,
+                            )
+                            jobs.append(j)
+                        uid = self.uid()
+                        msg = "Sent %s items for %s into a %s"
+                        logger.info(msg, len(missing), uid, pool)
+                        iterator = _set_tqdm(futures.as_completed(jobs), total=len(jobs))
+                        for job in iterator:
+                            out.update(job.result())  # raise asap
+                    logger.info("Finished processing %s items for %s", len(missing), uid)
+                if missing:
+                    folder = self.uid_folder()
+                    if folder is not None:
+                        utils.best_effort_utime(folder)
         try:
             cache_dict = self.cache_dict
         except ValueError:  # no caching
             return (out[k] for k, _ in uid_items)
         if out:  # keep in ram activated but no folder
-            with cache_dict.writer() as writer:
+            with cache_dict.write():
                 for x, y in out.items():
-                    writer[x] = y
+                    cache_dict[x] = y
         msg = "Recovering %s items for %s from %s"
-        # using factory because uid is too slow for here
-        logger.debug(msg, len(uid_items), self._factory(), self.cache_dict)
+        logger.debug(msg, len(uid_items), state.factory, cache_dict)
         return (cache_dict[k] for k, _ in uid_items)
 
     def _call_and_store(
@@ -505,15 +475,14 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
         outputs = self._run_method(items)
         sentinel = base.Sentinel()
         with contextlib.ExitStack() as estack:
-            writer = d
             if isinstance(d, CacheDict):
-                writer = estack.enter_context(d.writer())  # type: ignore
+                estack.enter_context(d.write())
             in_out = itertools.zip_longest(_set_tqdm(items), outputs, fillvalue=sentinel)
             for item, output in in_out:
                 if item is sentinel or output is sentinel:
                     msg = f"Cached function did not yield exactly once per item: {item=!r}, {output=!r}"
                     raise RuntimeError(msg)
-                writer[item_uid(item)] = output
+                d[item_uid(item)] = output
         # don't return the whole cache dict if data is cached
         return {} if use_cache_dict else d
 
@@ -522,7 +491,7 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
 class MapInfraMethod(base.InfraMethod):
     item_uid: tp.Callable[[tp.Any], str] = base.Sentinel()  # type: ignore
     cache_type: str | None = None
-    params: tp.Tuple[str, ...] = ()
+    params: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -548,6 +517,6 @@ class MapInfraMethod(base.InfraMethod):
             collections.abc.Sequence,
         ]:
             raise TypeError(
-                "Decorated method single argument should be annnotated as List, Tuple, Sequence or Iterable "
+                "Decorated method single argument should be annotated as List, Tuple, Sequence or Iterable "
                 f"(got {origin} from {param!r})"
             )

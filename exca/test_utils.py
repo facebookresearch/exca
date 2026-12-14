@@ -5,34 +5,41 @@
 # LICENSE file in the root directory of this source tree.
 
 import collections
+import concurrent.futures
 import datetime
 import os
+import stat
+import threading
 import typing as tp
 from pathlib import Path
 
 import pydantic
 import pytest
+import yaml
 
-from . import utils
+import exca
+
+from . import steps, utils
 from .confdict import ConfDict
-from .utils import to_dict
+from .utils import ShortItemUid, to_dict
 
 
-class C(pydantic.BaseModel):
+class BaseModel(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra="forbid")
+
+
+class C(BaseModel):
     param: int = 12
     _exclude_from_cls_uid = (".",)
 
 
-class A(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class A(BaseModel):
     _exclude_from_cls_uid = ("y",)
     x: int = 12
     y: str = "hello"
 
 
-class B(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class B(BaseModel):
     a1: A
     a2: A = A()
     a3: A = A(x=13)
@@ -83,20 +90,17 @@ def test_to_dict_uid() -> None:
     assert out == expected
 
 
-class D2(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class D2(BaseModel):
     uid: tp.Literal["D2"] = "D2"
 
 
-class D1(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class D1(BaseModel):
     uid: tp.Literal["D1"] = "D1"
     anything: int = 12
     sub: D2 = D2()
 
 
-class Discrim(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class Discrim(BaseModel):
     inst: D1 | D2 = pydantic.Field(..., discriminator="uid")
     something_else: tp.List[str] | int
     seq: tp.List[tp.List[tp.Annotated[D1 | D2, pydantic.Field(discriminator="uid")]]]
@@ -104,8 +108,7 @@ class Discrim(pydantic.BaseModel):
 
 
 def test_missing_discriminator() -> None:
-    class DiscrimD(pydantic.BaseModel):
-        model_config = pydantic.ConfigDict(extra="forbid")
+    class DiscrimD(BaseModel):
         instd: D1 | D2
 
     _ = DiscrimD(instd={"uid": "D1"})  # type: ignore
@@ -118,12 +121,12 @@ def test_discriminators(caplog: tp.Any) -> None:
         seq=[[{"uid": "D2"}, {"uid": "D1"}]],  # type: ignore
     )
     expected = """inst.uid: D2
+something_else: 12
 seq:
 - - uid: D2
-  - anything: 12
+  - uid: D1
+    anything: 12
     sub.uid: D2
-    uid: D1
-something_else: 12
 stuff: []
 """
     # check uid of subinstance (should not have discriminator)
@@ -133,10 +136,10 @@ stuff: []
     out = ConfDict.from_model(d).to_yaml()
     assert out == expected
     expected = """inst.uid: D2
+something_else: 12
 seq:
 - - uid: D2
   - uid: D1
-something_else: 12
 """
     out = ConfDict.from_model(d, exclude_defaults=True).to_yaml()
     assert not caplog.records
@@ -168,6 +171,19 @@ def test_recursive_freeze() -> None:
         assert sub.model_config["frozen"]
 
 
+class _Priv(pydantic.BaseModel):
+    _v: int = pydantic.PrivateAttr(0)
+
+
+def test_recursive_freeze_idempotent() -> None:
+    m = _Priv()
+    for _ in range(2000):
+        # [m] to bypass early return / exercise skip=_is_frozen
+        utils.recursive_freeze([m])
+    m._v = 1
+    assert m._v == 1
+
+
 class OptDiscrim(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra="forbid")
     val: tp.Annotated[D1 | D2, pydantic.Field(discriminator="uid")] | None = None
@@ -179,6 +195,52 @@ def test_optional_discriminator(caplog: tp.Any) -> None:
     assert not caplog.records
     expected = "val.uid: D2\n"
     assert out == expected
+
+
+class RecursiveLeaf(BaseModel):
+    edge_type: tp.Literal["leaf"] = "leaf"
+
+
+class RecursiveEdge(BaseModel):
+    infra: exca.TaskInfra = exca.TaskInfra(cluster=None)
+    edge_type: tp.Literal["edge"] = "edge"
+    child: "RecursiveElem"
+
+    @infra.apply
+    def run(self) -> None:
+        return
+
+
+RecursiveElem = tp.Annotated[
+    RecursiveLeaf | RecursiveEdge,
+    pydantic.Field(discriminator="edge_type"),
+]
+
+
+def test_recursive_discriminated_union(tmp_path: Path) -> None:
+    """Test that recursive discriminated unions work with infra.config().
+
+    This tests the fix for KeyError when using recursive types with
+    discriminated unions, where model_json_schema() returns a $ref schema.
+    """
+    cfg = RecursiveEdge(
+        infra=exca.TaskInfra(cluster=None, folder=tmp_path), child=RecursiveLeaf()
+    )
+    # This should work without KeyError
+    result = cfg.infra.config(exclude_defaults=True)
+    assert result == {"child": {"edge_type": "leaf"}}
+    # Test with uid=True as well
+    result_uid = cfg.infra.config(uid=True, exclude_defaults=True)
+    assert "child" in result_uid
+    # Test deep recursion
+    cfg_deep = RecursiveEdge(
+        infra=exca.TaskInfra(cluster=None, folder=tmp_path),
+        child=RecursiveEdge(
+            infra=exca.TaskInfra(cluster=None, folder=tmp_path), child=RecursiveLeaf()
+        ),
+    )
+    result_deep = cfg_deep.infra.config(exclude_defaults=True)
+    assert result_deep == {"child": {"child": {"edge_type": "leaf"}, "edge_type": "edge"}}
 
 
 @pytest.mark.parametrize("replace", (True, False))
@@ -193,11 +255,11 @@ def test_temporary_save_path(
         assert str(tmp).endswith(".txt")
         tmp.write_text("12")
         if existing_content:
-            assert filepath.read_text() == existing_content
+            assert filepath.read_text("utf8") == existing_content
     expected = "12"
     if existing_content is not None and not replace:
         expected = "blublu"
-    assert filepath.read_text() == expected
+    assert filepath.read_text("utf8") == expected
 
 
 def test_temporary_save_path_error() -> None:
@@ -245,8 +307,7 @@ class MissingForbid(pydantic.BaseModel):
     param: int = 12
 
 
-class WithMissingForbid(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class WithMissingForbid(BaseModel):
     missing: MissingForbid = MissingForbid()
 
 
@@ -264,8 +325,7 @@ class D(pydantic.BaseModel):
     x: int = 12
 
 
-class A12(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class A12(BaseModel):
     _exclude_from_cls_uid = ("y",)
     name: str = "name"
     unneeded: str = "is default"
@@ -273,8 +333,7 @@ class A12(pydantic.BaseModel):
     y: str = "hello"
 
 
-class NewDefault(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class NewDefault(BaseModel):
     a: A12 = A12(x=13)
 
 
@@ -298,8 +357,7 @@ def test_new_default(value: int, expected: str, with_y: bool) -> None:
     assert m2.a.x == value
 
 
-class NewDefaultOther(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class NewDefaultOther(BaseModel):
     a: A12 = A12(x=13, y="stuff")
 
 
@@ -309,20 +367,18 @@ def test_new_default_other() -> None:
     assert out.to_yaml().strip() == "{}"
 
 
-class NewDefaultOther2diff(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class NewDefaultOther2diff(BaseModel):
     a: A12 = A12(x=13, unneeded="something else", y="stuff")
 
 
 def test_new_default_other2diff() -> None:
-    # revert unneeded to default, so it wont show in model_dump, but we need to define x=13
+    # revert unneeded to default, so it won't show in model_dump, but we need to define x=13
     m = NewDefaultOther2diff(a={"x": 13, "unneeded": "is default"})  # type: ignore
     out = ConfDict.from_model(m, uid=True, exclude_defaults=True)
     assert out.to_yaml().strip() == "a.x: 13"
 
 
-class ActualDefaultOverride(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class ActualDefaultOverride(BaseModel):
     a: A12 = A12(x=12)
     a_default: A12 = A12()
 
@@ -332,13 +388,12 @@ def test_actual_default_override() -> None:
     out = ConfDict.from_model(m, uid=True, exclude_defaults=True)
     assert out.to_yaml().strip() == "a.x: 13"
     #
-    m = ActualDefaultOverride(a={"x": 12, "y": "stuff"}, a_default={"x": 12, "y": "stuff"})  # type: ignore
+    m = ActualDefaultOverride(a={"x": 12, "y": "stuff"}, a_default={"x": 12, "y": "stuff"})  # type: ignore  # fmt: skip
     out = ConfDict.from_model(m, uid=True, exclude_defaults=True)
     assert out.to_yaml().strip() == "{}"
 
 
-class DiscrimDump(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class DiscrimDump(BaseModel):
     inst: D1 | D2 = pydantic.Field(D1(), discriminator="uid")
 
 
@@ -354,13 +409,12 @@ def test_dump() -> None:
 D1D2 = tp.Annotated[D1 | D2, pydantic.Field(discriminator="uid")]
 
 
-class OrderedDump(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class OrderedDump(BaseModel):
     insts: collections.OrderedDict[str, D1D2] = collections.OrderedDict()
 
 
 def test_ordered_dict() -> None:
-    od = OrderedDump(insts={"blublu": {"uid": "D1"}, "stuff": {"uid": "D2"}, "blublu2": {"uid": "D1"}})  # type: ignore
+    od = OrderedDump(insts={"blublu": {"uid": "D1"}, "stuff": {"uid": "D2"}, "blublu2": {"uid": "D1"}})  # type: ignore  # fmt: skip
     out = ConfDict.from_model(od, uid=True, exclude_defaults=True)
     # check that nothing alters the order
     assert isinstance(out["insts"], collections.OrderedDict)
@@ -375,8 +429,7 @@ def test_ordered_dict() -> None:
     assert out.to_uid() == uid
 
 
-class ComplexDiscrim(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class ComplexDiscrim(BaseModel):
     inst: dict[str, tuple[D1D2, bool]] | None = None
 
 
@@ -408,6 +461,14 @@ def test_find_models() -> None:
     assert all(isinstance(y, A) for y in out.values())
 
 
+def test_find_models_breaks_cycles() -> None:
+    hcfg = HierarchicalCfg(content=[HierarchicalCfg()])  # sibling shares default `a`
+    hcfg.content.append(hcfg)
+    out = utils.find_models(hcfg, A)  # must terminate
+    # shared acyclic models still emitted per path; the self-reference is skipped
+    assert set(out) == {"a", "_a", "content.0.a", "content.0._a"}
+
+
 def test_fast_unlink(tmp_path: Path) -> None:
     # file
     fp = tmp_path / "blublu.txt"
@@ -425,11 +486,14 @@ def test_fast_unlink(tmp_path: Path) -> None:
     assert not fp.exists()
 
 
-class ComplexTypesConfig(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(extra="forbid")
+class ComplexTypesConfig(BaseModel):
     x: pydantic.DirectoryPath = Path("/")
     y: datetime.timedelta = datetime.timedelta(minutes=1)
+    # ImportString needs to work (serialize_as_any=False in model_dump)
     z: pydantic.ImportString = ConfDict
+    values: set[str] = {str(k) for k in range(4)}
+    frozen: frozenset[str] = frozenset(str(k) for k in range(4))
+    ints: set[int] = {8, 1, 10}
 
 
 def test_complex_types() -> None:
@@ -438,6 +502,237 @@ def test_complex_types() -> None:
     expected = """x: /
 y: PT1M
 z: exca.confdict.ConfDict
+values:
+- '0'
+- '1'
+- '2'
+- '3'
+frozen:
+- '0'
+- '1'
+- '2'
+- '3'
+ints:
+- 1
+- 8
+- 10
 """
     assert out.to_yaml() == expected
-    assert out.to_uid().startswith("x=-,y=PT1M,z=exca.confdict.ConfDict")
+    assert out.to_uid() == (
+        "x=-,y=PT1M,ints=(1,8,10),frozen=(0,1,2,3),"
+        "values=(0,1,2,3),z=exca.confdict.ConfDict-433fdd7b"
+    )
+
+
+class BasicP(pydantic.BaseModel):
+    b: pydantic.BaseModel | None = None
+    infra: exca.TaskInfra = exca.TaskInfra(version="12")
+
+    @infra.apply
+    def func(self) -> int:
+        return 12
+
+
+def test_basic_pydantic() -> None:
+    b = BasicP(b={"uid": "D2"})  # type: ignore
+    with pytest.raises(RuntimeError) as e:
+        b.infra.clone_obj()
+    assert "discriminated union" in e.value.args[0]
+
+
+class CO(BaseModel):
+    stuff: str = "blublu"
+
+    def _exca_uid_dict_override(self) -> dict[str, tp.Any]:
+        return {"override": "success"}
+
+
+class ConfWithOverride(BaseModel):
+    a: A = A()
+    s: CO = CO()
+
+
+@pytest.mark.parametrize("uid", (True, False))
+@pytest.mark.parametrize("exc", (True, False))
+@pytest.mark.parametrize("raw", (True, False))
+@pytest.mark.parametrize("bypass", (True, False))
+@pytest.mark.parametrize("use_exporter", (True, False))
+def test_uid_dict_override(
+    uid: bool, exc: bool, raw: bool, bypass: bool, use_exporter: bool
+) -> None:
+    # use model with override as model or sub-model
+    if raw:
+        model = CO(stuff="blu")
+    else:
+        model = ConfWithOverride(s={"stuff": "blu"})  # type: ignore
+    # use the ConfDict directly, or the exporter (which allows bypassing the override)
+    if use_exporter:
+        exporter = utils.ConfigExporter(
+            uid=uid, exclude_defaults=exc, ignore_first_override=bypass
+        )
+        cfg = ConfDict(exporter.apply(model))
+    else:
+        cfg = ConfDict.from_model(model, uid=uid, exclude_defaults=exc)
+    out = cfg.to_yaml()
+    if uid and exc and not (use_exporter and raw and bypass):
+        assert "override" in out
+    else:
+        assert "override" not in out
+
+
+def test_check_configs(tmp_path: Path) -> None:
+    """Test ConfigDump: creates files, detects inconsistencies, handles corruption."""
+    model = A(x=5, y="test")
+    dump = utils.ConfigDump(model=model)
+
+    # Creates config files
+    dump.check_and_write(tmp_path)
+    assert (tmp_path / "uid.yaml").exists()
+    assert "x: 5" in (tmp_path / "uid.yaml").read_text("utf8")
+
+    # Detects inconsistent uid.yaml (error includes model info)
+    (tmp_path / "uid.yaml").write_text("x: 999\n")
+    with pytest.raises(RuntimeError, match="(?s)Inconsistent.*this is for object"):
+        dump.check_and_write(tmp_path)
+
+    # Handles corrupted files (deletes and recreates)
+    (tmp_path / "uid.yaml").write_text("invalid: yaml: {{")
+    dump.check_and_write(tmp_path)
+    assert "x: 5" in (tmp_path / "uid.yaml").read_text("utf8")
+
+    # Works with list of models (writes as list, not wrapped)
+    models = [A(x=1), A(x=2)]
+    folder2 = tmp_path / "list_test"
+    folder2.mkdir()
+    utils.ConfigDump(model=models).check_and_write(folder2)
+    content = (folder2 / "uid.yaml").read_text("utf8")
+    assert content == "- x: 1\n- x: 2\n"
+
+
+class OrderYamlStep(steps.Step):
+    b: int = 2
+    a: int = 1
+
+    def _run(self, value: int = 0) -> int:
+        return value + self.a + self.b
+
+
+def test_check_configs_accepts_uid_yaml_key_order_change(tmp_path: Path) -> None:
+    step = OrderYamlStep(a=3, b=5, infra=steps.backends.Cached(folder=tmp_path))
+    assert step.run() == 8
+
+    uid_file = step.lookup().paths.step_folder / "uid.yaml"
+    current = uid_file.read_text("utf8")
+    uid_file.write_text(yaml.safe_dump(yaml.safe_load(current), sort_keys=True))
+    assert uid_file.read_text("utf8") != current
+
+    assert step.clone().run() == 8
+
+
+def test_check_configs_concurrently(tmp_path: Path) -> None:
+    def check(folder: Path, barrier: threading.Barrier) -> None:
+        barrier.wait()
+        utils.ConfigDump(model=A(x=5, y="test")).check_and_write(folder)
+
+    dump = utils.ConfigDump(model=A(x=5, y="test"))
+    for index in range(20):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        (folder / "uid.yaml").write_text(dump._to_yaml("uid"))
+        barrier = threading.Barrier(18)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=18) as pool:
+            futures = [pool.submit(check, folder, barrier) for _ in range(18)]
+            for future in futures:
+                future.result()
+
+
+def test_confdict_override_yaml() -> None:
+    """Regression: safe_dump must handle nested ConfDict (dict subclass)."""
+
+    class M(BaseModel):
+        x: str = "blublu"
+
+        def _exca_uid_dict_override(self) -> ConfDict:
+            return ConfDict({"nested": {"value": self.x}})
+
+    assert "hello" in utils.ConfigDump(model=M(x="hello"))._to_yaml("uid")
+
+
+@pytest.mark.parametrize("length", [10, 256, 257, 500, 999, 1000, 5000])
+def test_short_item_uid_idempotent(length: int) -> None:
+    short = ShortItemUid(str, 256)
+    once = short("a" * length)
+    assert short(once) == once
+
+
+@pytest.mark.parametrize(
+    "num,max_chunks,min_items_per_chunk,expected",
+    [
+        (0, 5, 1, ()),
+        (1, 5, 1, (1,)),
+        (12, 5, 4, (4, 4, 4)),
+        (13, 2, 5, (7, 6)),
+        (13, None, 5, (5, 5, 3)),
+    ],
+)
+def test_to_chunks(
+    num: int, max_chunks: int | None, min_items_per_chunk: int, expected: tuple[int, ...]
+) -> None:
+    data = list(range(num))
+    chunks = utils.to_chunks(
+        data, max_chunks=max_chunks, min_items_per_chunk=min_items_per_chunk
+    )
+    assert tuple(len(c) for c in chunks) == expected
+
+
+def test_pool_executor_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(**_kwargs: tp.Any) -> tp.Any:
+        raise PermissionError("simulated sem_open EPERM")
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", boom)
+    ex = utils.make_pool_executor("processpool", max_workers=2)
+    assert isinstance(ex, concurrent.futures.ThreadPoolExecutor)
+    ex.shutdown()
+
+
+def test_setup_shared_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "shared"
+    root.mkdir()
+    fp = root / "file"
+    fp.touch()
+    fp.chmod(0o600)
+    read_only = root / "read_only"
+    read_only.touch()
+    read_only.chmod(0o400)
+    monkeypatch.setattr(utils, "_current_umask", lambda: 0o077)
+    which = utils.shutil.which
+    monkeypatch.setattr(
+        utils.shutil, "which", lambda name: None if name == "setfacl" else which(name)
+    )
+    with pytest.warns(UserWarning, match="umask 002"):
+        utils.setup_shared_folder(root)
+    assert stat.S_IMODE(fp.stat().st_mode) == 0o660
+    assert stat.S_IMODE(read_only.stat().st_mode) == 0o440
+
+
+@pytest.mark.parametrize(
+    "mode,mask,expected",
+    [
+        (0o700, 0o022, 0o755),
+        (0o600, 0o022, 0o644),
+        (0o600, 0o002, 0o664),
+        (0o400, 0o022, 0o444),
+        (0o600, 0o077, 0o600),
+    ],
+)
+def test_widen_to_umask(tmp_path: Path, mode: int, mask: int, expected: int) -> None:
+    fp = tmp_path / "sub" / "a_file"
+    fp.parent.mkdir()
+    fp.touch()
+    fp.chmod(mode)
+    previous = os.umask(mask)
+    try:
+        utils.widen_to_umask(tmp_path)
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(fp.stat().st_mode) == expected

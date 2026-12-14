@@ -4,6 +4,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextvars
 import inspect
 import logging
 import shutil
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 
 class FuncConfigProtocol(tp.Protocol[X]):
-    model_fields: tp.ClassVar[tp.Dict[str, pydantic.fields.FieldInfo]]
+    model_fields: tp.ClassVar[dict[str, pydantic.fields.FieldInfo]]
     infra: TaskInfra
 
     def __init__(self, *, infra: TaskInfra, **kwargs: tp.Any) -> None: ...
@@ -37,14 +38,13 @@ class FuncConfig(pydantic.BaseModel):
         extra="forbid", arbitrary_types_allowed=True, protected_namespaces=("model_conf",)
     )
     # as a tuple to avoid getting bounded
-    _func: tp.ClassVar[tp.Tuple[tp.Callable[..., tp.Any]]]
+    _func: tp.ClassVar[tuple[tp.Callable[..., tp.Any]]]
 
     @infra.apply
     def build(self) -> tp.Any:
         """Build the underlying buildable object for this config"""
-        params = {
-            name: getattr(self, name) for name in self.model_fields if name != "infra"
-        }
+        fields = type(self).model_fields
+        params = {name: getattr(self, name) for name in fields if name != "infra"}
         return self._func[0](**params)
 
     def __reduce__(self) -> tp.Any:
@@ -53,12 +53,12 @@ class FuncConfig(pydantic.BaseModel):
 
 
 def _unpickle_cfg(
-    func: tp.Callable[..., X], kwargs: tp.Dict[str, tp.Any]
+    func: tp.Callable[..., X], kwargs: dict[str, tp.Any]
 ) -> FuncConfigProtocol[X]:
     return to_config(func, **kwargs)
 
 
-def to_config_model(func: tp.Callable[..., X]) -> tp.Type[FuncConfigProtocol[X]]:
+def to_config_model(func: tp.Callable[..., X]) -> type[FuncConfigProtocol[X]]:
     """Create a pydantic model based on a function, with an additional infra
     argument for caching and remove configuration
 
@@ -112,7 +112,7 @@ def to_config(func: tp.Callable[..., X], **kwargs: tp.Any) -> FuncConfigProtocol
 
 class FunctionWithInfra(tp.Generic[X]):
     def __init__(
-        self, func: tp.Callable[..., X], infra: TaskInfra | tp.Dict[str, tp.Any]
+        self, func: tp.Callable[..., X], infra: TaskInfra | dict[str, tp.Any]
     ) -> None:
         self.infra = infra
         self.func = func
@@ -120,7 +120,11 @@ class FunctionWithInfra(tp.Generic[X]):
     def config(self, **kwargs: tp.Any) -> FuncConfigProtocol[X]:
         return to_config(self.func, infra=self.infra, **kwargs)
 
-    def __call__(self, **kwargs: tp.Any) -> X:
+    def __call__(self, *args: tp.Any, **kwargs: tp.Any) -> X:
+        if args:
+            msg = "Positional arguments are disabled when using exca.helpers.with_infra"
+            msg += f" (got: {args})"
+            raise RuntimeError(msg)
         return self.config(**kwargs).build()
 
     def __repr__(self) -> str:
@@ -156,7 +160,7 @@ class with_infra:
         return FunctionWithInfra(func, self.infra)
 
 
-def validate_kwargs(func: tp.Callable[..., tp.Any], kwargs: tp.Dict[str, tp.Any]) -> None:
+def validate_kwargs(func: tp.Callable[..., tp.Any], kwargs: dict[str, tp.Any]) -> None:
     """Validates mandatory/extra args and basic types (str/int/float)
 
     Parameters
@@ -179,15 +183,16 @@ def validate_kwargs(func: tp.Callable[..., tp.Any], kwargs: tp.Dict[str, tp.Any]
     if not has_kwargs:
         additional = set(kwargs) - set(params.keys())
         if additional:
-            raise ValueError(f"Extra parameter(s) for {func}: {additional}")
+            msg = f"Extra parameter(s) for {func}:\n{additional}"
+            msg += f"\n(available: {set(params) - set(kwargs)})"
+            raise ValueError(msg)
     # check for correct types (only basic ones)
     for name, val in kwargs.items():
         if name in params:  # in case of **kwargs, it may not exist
             annot = params[name].annotation
             if annot in (bool, str, int, float) and not isinstance(val, annot):
-                raise TypeError(
-                    f"Wrong type {type(val)} for {name!r} in {func} (expected {annot})"
-                )
+                msg = f"Wrong type {type(val)} for {name!r} in {func} (expected {annot})"
+                raise TypeError(msg)
 
 
 # only used for typing, this is a bit hacky but convenient
@@ -201,7 +206,7 @@ class InfraSlurmJob(submitit.SlurmJob[tp.Any]):
 def find_slurm_job(
     *, job_id: str, folder: str | Path | None = None
 ) -> InfraSlurmJob | None:
-    r"""Attemps to instantiate a submitit.SlurmJob instance from a cache folder and a `job_id`,
+    r"""Attempts to instantiate a submitit.SlurmJob instance from a cache folder and a `job_id`,
     looking for it recursively.
     This is based on default configuration of the log folder position
     (:code:`<cache folder>/logs/<username>/<job_id>`), and some additional heuristic that may be
@@ -277,9 +282,8 @@ def find_slurm_job(
         if not sub.is_dir():
             continue
         if folder.parent.name == "logs":
-            if all(
-                x.isdigit() for x in sub.name.split("_")
-            ):  # looks like a submitit job folder
+            # looks like a submitit job folder:
+            if all(x.isdigit() for x in sub.name.split("_")):
                 if any(sub.glob("*_submitted.pkl")):  # definitely is one
                     return None  # stop iteratoring through this log folder
         job = find_slurm_job(folder=sub, job_id=job_id)
@@ -317,3 +321,221 @@ def update_uids(folder: str | Path, dryrun: bool = True):
     logger.warning(msg, folder, newfolder)
     if not dryrun:
         shutil.move(folder, newfolder)
+
+
+def _get_subclasses(cls: type[X]) -> list[type[X]]:
+    """Returns all the subclasses of a given class."""
+    subclasses = []
+    for subclass in cls.__subclasses__():
+        subclasses.append(subclass)
+        subclasses.extend(_get_subclasses(subclass))
+    return subclasses
+
+
+# Context variable to track which instances are currently being serialized (to avoid recursion)
+# Uses object IDs so nested DiscriminatedModels each get their discriminator key
+_dumping_ids: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar(
+    "_dumping_ids", default=frozenset()
+)
+
+
+def _add_validation_error_note(err: pydantic.ValidationError) -> None:
+    """Annotate a ValidationError with a readable summary.
+
+    Pydantic's union-type validation embeds internal type descriptors in
+    loc paths (``steps.json-or-python[...].0.coef``) and generates
+    spurious errors from rejected union branches.  When detected, this
+    appends a note with cleaned paths.
+    """
+    noise = {"dict_type", "list_type"}
+    lines: list[str] = []
+    needs_note = False  # True once any loc path contains union-type noise
+    for e in err.errors():
+        orig_loc = e.get("loc", ())
+        loc = tuple(p for p in orig_loc if not (isinstance(p, str) and "[" in p))
+        if loc != orig_loc:
+            needs_note = True
+        if e["type"] not in noise:
+            loc_str = ".".join(str(p) for p in loc)
+            lines.append(f"  {loc_str}: {e['msg']}" if loc_str else f"  {e['msg']}")
+    if needs_note and lines:
+        err.add_note("----------\nSummary:\n" + "\n".join(lines))
+
+
+class DiscriminatedModel(pydantic.BaseModel):
+    """Preserves the types of child class instance passed in pydantic
+    models during serialization and de-serialization. This is achieved
+    by injecting a key upon serialization.
+
+    By default the key is "type" but this can be customized through heritage
+    (eg: :code:`class SubNamedModel(NamedModel, discriminator_key="name")`)
+
+    Subclasses can be instantiated from any ancestor by passing the
+    discriminator key:
+
+    .. code-block:: python
+
+        class Base(DiscriminatedModel, discriminator_key="name"):
+            ...
+        class Child(Base):
+            value: int = 0
+
+        obj = Base(name="Child", value=3)  # returns a Child instance
+
+    Note
+    ----
+    experimental feature
+    """
+
+    # ref: https://github.com/pydantic/pydantic/issues/7366
+
+    model_config = pydantic.ConfigDict(extra="forbid", validation_error_cause=True)
+    _exca_discriminator_key: tp.ClassVar[str] = "type"
+    _exca_subclass_cache: tp.ClassVar[dict[str, type["DiscriminatedModel"]] | None] = None
+
+    if not tp.TYPE_CHECKING:
+
+        def __init__(self, /, **kwargs: tp.Any) -> None:
+            try:
+                super().__init__(**kwargs)
+            except pydantic.ValidationError as e:
+                _add_validation_error_note(e)
+                raise
+
+    @classmethod
+    def _get_discriminated_subclasses(cls) -> dict[str, type["DiscriminatedModel"]]:
+        """Map from subclass __name__ to subclass, for the shared discriminator key."""
+        # __dict__ to get own class cache only, not its ancestor's
+        cached = cls.__dict__.get("_exca_subclass_cache")
+        if cached is not None:
+            return cached  # walking all subclasses is expensive at scale
+        key = cls._exca_discriminator_key
+        val_classes: dict[str, type[DiscriminatedModel]] = {}
+        for s in _get_subclasses(cls) + [cls]:
+            if s._exca_discriminator_key != key:
+                continue
+            val = s.__name__
+            past = val_classes.get(val, None)
+            if past is not None and past.__module__ != s.__module__:
+                msg = f"2 subclasses from different modules are named {val!r}: {past} and {s}."
+                raise RuntimeError(msg)
+            val_classes[val] = s
+        cls._exca_subclass_cache = val_classes
+        return val_classes
+
+    def __new__(cls, /, **kwargs: tp.Any) -> "DiscriminatedModel":
+        """Dispatch to the right subclass so pydantic __init__ validates the correct model."""
+        key = cls._exca_discriminator_key
+        type_name = kwargs.get(key)
+        if type_name is not None and type_name != cls.__name__:
+            target = cls._get_discriminated_subclasses().get(type_name)
+            if target is not None:
+                return super().__new__(target)
+        return super().__new__(cls)
+
+    @classmethod
+    def __init_subclass__(
+        cls, discriminator_key: str | None = None, **kwargs: tp.Any
+    ) -> None:
+        if discriminator_key is not None:
+            cls._exca_discriminator_key = discriminator_key
+        for ancestor in cls.__mro__:
+            if issubclass(ancestor, DiscriminatedModel):
+                if "_exca_subclass_cache" in ancestor.__dict__:
+                    ancestor._exca_subclass_cache = None  # new class -> stale
+        super().__init_subclass__(**kwargs)
+
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: tp.Any) -> None:
+        key = cls._exca_discriminator_key
+        if key in cls.model_fields:
+            msg = f"{cls!r} cannot have a {key!r} field as it is used as "
+            msg += "discriminator key (automatically added to the serialization)"
+            raise RuntimeError(msg)
+
+    @pydantic.model_serializer(mode="wrap")
+    def _inject_type_on_serialization(
+        self,
+        handler: pydantic.SerializerFunctionWrapHandler,
+        info: pydantic.SerializationInfo,
+    ) -> dict[str, tp.Any]:
+        """Serialize as the actual runtime type (serialize_as_any behavior).
+
+        This ensures all fields from the actual subclass are included in the
+        serialization, even when the type hint is the base class. This allows
+        proper round-trip serialization/deserialization of discriminated models
+        without requiring `serialize_as_any=True` globally.
+        """
+        # Check if THIS instance is already being serialized (recursive call from model_dump below)
+        my_id = id(self)
+        current_ids = _dumping_ids.get()
+        if my_id in current_ids:
+            # delegates to model_dump with serialize_as_any=True
+            # for the actual serialization.
+            return handler(self)
+
+        # Set flag for this instance and use model_dump with serialize_as_any=True
+        token = _dumping_ids.set(current_ids | {my_id})
+        try:
+            result = self.model_dump(
+                mode=info.mode or "python",
+                exclude_defaults=info.exclude_defaults,
+                exclude_none=info.exclude_none,
+                exclude_unset=info.exclude_unset,
+                by_alias=info.by_alias,
+                serialize_as_any=True,
+            )
+        finally:
+            _dumping_ids.reset(token)
+
+        # Inject discriminator key
+        cls = type(self)
+        key = cls._exca_discriminator_key
+        name = cls.__name__
+        if key not in result:
+            return {key: name, **result}  # type first for readability
+        # serialization can be reentrant in some pydantic version (not sure why)
+        # so the field may be prepopulated
+        if result[key] != name:
+            msg = f"Field {key!r} in {cls} has unexpected value {result[key]}"
+            raise ValueError(msg)
+        return result
+
+    @pydantic.model_validator(mode="wrap")  # noqa  # the decorator position is correct
+    @classmethod
+    def _retrieve_type_on_deserialization(
+        cls, value: tp.Any, handler: pydantic.ValidatorFunctionWrapHandler
+    ) -> "DiscriminatedModel":
+        key = cls._exca_discriminator_key
+        if isinstance(value, str):
+            value = {key: value}  # -> instantiate corresponding class with default params
+        options: list[str] = []
+        if isinstance(value, dict):
+            # WARNING: we do not want to modify `value` (from the outer scope)
+            # WARNING2: `sub_cls(**modified_value)` triggers recursion -> remove config key
+            value = value.copy()
+            sub_cls_val = value.pop(key, None)
+            if sub_cls_val is not None and sub_cls_val != cls.__name__:
+                val_classes = cls._get_discriminated_subclasses()
+                if sub_cls_val not in val_classes:
+                    # https://docs.pydantic.dev/latest/concepts/validators/#raising-validation-errors
+                    # -> should not use a KeyError for pydantic to handle unions in type
+                    msg = f"Unknown subclass discriminator {sub_cls_val!r} for {cls}, available: {list(val_classes)}"
+                    raise ValueError(msg)  # use ValueError
+                return val_classes[sub_cls_val](**value)  # type: ignore
+            elif sub_cls_val is None:
+                # Only suggest "forgot discriminator" if extras match some subclass's
+                # fields; otherwise it's a plain typo and the hint misleads.
+                extras = set(value) - set(cls.model_fields)
+                subclasses = _get_subclasses(cls=cls)
+                if extras and any(extras <= set(s.model_fields) for s in subclasses):
+                    options = [x.__name__ for x in subclasses + [cls]]
+        try:
+            return handler(value)  # type: ignore
+        except pydantic.ValidationError as e:
+            if not options:
+                raise
+            msg = f"Validation of {cls.__name__!r} failed; you may have forgotten to specify "
+            msg += f"the discriminator key {cls._exca_discriminator_key!r} "
+            msg += f"(available: {options})\n\nOriginal error: {e}"
+            raise ValueError(msg) from e

@@ -6,6 +6,7 @@
 
 import collections
 import subprocess
+import sys
 import tempfile
 import typing as tp
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 
 from exca import ConfDict
 
+from .map import MapInfra
 from .task import TaskInfra
 from .workdir import WorkDir
 
@@ -35,7 +37,6 @@ class SubInfra(Base):
 
 
 class SubFunc(Base):
-
     def func(self) -> int:
         return 3 * super().func()
 
@@ -60,11 +61,29 @@ class SubBase(Base):
     pass
 
 
-def test_subclass_infra(tmp_path: Path) -> None:
-    whatever = SubInfra(param=13, tag="hello", infra={"folder": tmp_path})  # type: ignore
+# with map infra
+class BaseMap(pydantic.BaseModel):
+    infra: MapInfra = MapInfra(version="12")
+    tag: str = "whatever"
+
+    @infra.apply(item_uid=str)
+    def func(self, inds: tp.Sequence[int]) -> tp.Iterator[float]:
+        for ind in inds:
+            yield ind * np.random.rand()
+
+
+class SubMapInfra(BaseMap):
+    infra: MapInfra = MapInfra(version="24")
+
+
+def test_subclass_map_infra(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError):
-        # infra is not connected
-        _ = whatever.func()
+        _ = SubMapInfra(tag="hello", infra={"folder": tmp_path})  # type: ignore
+
+
+def test_subclass_infra(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError):
+        _ = SubInfra(param=13, tag="hello", infra={"folder": tmp_path})  # type: ignore
 
 
 def test_subclass_func(tmp_path: Path) -> None:
@@ -82,7 +101,7 @@ def test_subclass_infra_func(tmp_path: Path) -> None:
 
 
 def test_subclass_infra2_func(tmp_path: Path) -> None:
-    whatever = SubInfra2Func(param=13, tag="hello", infra={"folder": tmp_path}, infra2={"folder": tmp_path})  # type: ignore
+    whatever = SubInfra2Func(param=13, tag="hello", infra={"folder": tmp_path}, infra2={"folder": tmp_path})  # type: ignore  # fmt: skip
     assert whatever.func() == 78
     names = sorted(fp.name for fp in tmp_path.iterdir())
     assert tuple("SubInfra2Func.func" in n for n in names) == (False, True), names
@@ -119,8 +138,8 @@ def test_subclass_infra_func_raw(tmp_path: Path) -> None:
     "cls,name",
     [
         (Base, "Base.func,12"),
-        (SubFunc, "Base.func,12"),  # function is overriden
-        (SubInfra2Func, "Base.func,12"),  # function is overriden
+        (SubFunc, "Base.func,12"),  # function is overridden
+        (SubInfra2Func, "Base.func,12"),  # function is overridden
         (SubBase, "SubBase.func,12"),  # function is the same -> get new class
     ],
 )
@@ -178,7 +197,6 @@ def test_exclude_func_errors() -> None:
         _ = cfg.infra.config()
 
     with pytest.raises(TypeError):
-
         # pylint: disable=unused-variable
         class MyCfg4(MyCfg):
             infra: TaskInfra = TaskInfra(gpus_per_node=12)
@@ -357,16 +375,6 @@ def test_obj_in_obj() -> None:
     _ = Xp(base=base)
 
 
-class InfraNotApplied(pydantic.BaseModel):
-    infra: TaskInfra = TaskInfra()
-
-
-def test_infra_not_applied() -> None:
-    model = InfraNotApplied()
-    excluded = model.infra._exclude_from_cls_uid()
-    assert len(excluded) > 1
-
-
 class WrappedBase(pydantic.BaseModel):
     xp: Base = Base()
     infra: TaskInfra = TaskInfra(version="12")
@@ -378,7 +386,10 @@ class WrappedBase(pydantic.BaseModel):
 
 def test_tricky_update(tmp_path: Path) -> None:
     # pb in confdict for subconfig
-    infra: tp.Any = {"folder": tmp_path, "workdir": {"copied": [Path(__file__).parent]}}
+    infra: tp.Any = {
+        "folder": tmp_path,
+        "workdir": {"copied": [Path(__file__).parent], "includes": ("*.py",)},
+    }
     xp = Base().infra.clone_obj(infra=infra)
     wxp = WrappedBase(xp=xp)
     wxp.infra._update(dict(xp.infra))
@@ -443,6 +454,9 @@ def test_ordered_dict(tmp_path: Path) -> None:
     whatever3 = OrderedCfg(**cfg)
     assert ",".join(whatever3.d) == ",".join(keys2)
     assert whatever3.build() == ",".join(keys2)
+    # check modeldump/cloneobj
+    whatever4 = whatever3.infra.clone_obj()
+    assert ",".join(whatever4.d) == ",".join(whatever3.d)
 
 
 def test_unordered_dict() -> None:
@@ -513,6 +527,70 @@ def test_weird_types(tmp_path: Path) -> None:
     _ = whatever.build()
 
 
+class BaseModel(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="forbid")
+
+
+class FrozenBaseModel(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+
+@pytest.mark.parametrize("PydanticBase", (BaseModel, FrozenBaseModel))
+def test_large_frozen_model(
+    tmp_path: Path, PydanticBase: tp.Type[pydantic.BaseModel]
+) -> None:
+    fields: dict[str, tp.Any] = {f"int{k}": (int, k) for k in range(5)}
+    fields.update({f"str{k}": (str, str(k)) for k in range(5)})
+    for level in range(12):
+        Level = pydantic.create_model(f"Level{level}", **fields, __base__=PydanticBase)
+        fields[f"level{level}"] = (Level, Level())
+
+    class DeepH(PydanticBase):  # type: ignore
+        x: Level = Level()  # type: ignore
+        infra: TaskInfra = TaskInfra()
+
+        @infra.apply
+        def process(self) -> dict[str, tp.Any]:
+            return self.infra.config().flat()
+
+    # TODO: weirdly enough, model_dump (and therefore infra.config)
+    # does not work in a local job, and returns an empty dict
+    dh = DeepH(infra={"folder": tmp_path})
+    array = []
+    for k in range(10):  # instantiate several items just to check it works
+        array.append(dh.infra.clone_obj({"x.int0": k}))
+    out = array[0].process()
+    assert len(out) > 10000
+    assert isinstance(out, dict)
+
+
+class BasicP(pydantic.BaseModel):
+    b: pydantic.BaseModel | None = None
+    infra: TaskInfra = TaskInfra(version="12")
+
+    @infra.apply
+    def func(self) -> int:
+        return 12
+
+
+def test_basic_pydantic(tmp_path: Path) -> None:
+    _ = BasicP()
+
+
+class Ambiguous(pydantic.BaseModel):
+    float_or_list: float | list[float] = [0.0, 1.0]
+    infra: TaskInfra = TaskInfra(version="12")
+
+    @infra.apply
+    def func(self) -> tp.Any:
+        return self.float_or_list
+
+
+def test_ambiguous_clone() -> None:
+    a = Ambiguous()
+    a.infra.clone_obj({"float_or_list": 12})
+
+
 def test_defined_in_main() -> None:
     try:
         import neuralset as ns
@@ -524,7 +602,7 @@ def test_defined_in_main() -> None:
         cwd = Path(exca.__file__).parents[1]
     path = Path(__file__).with_suffix("").relative_to(cwd)
     cmd = str(path).replace("/", ".")
-    subprocess.check_call(f"python -m {cmd}".split(), shell=False, cwd=cwd)
+    subprocess.check_call([sys.executable, "-m", cmd], shell=False, cwd=cwd)
 
 
 if __name__ == "__main__":
@@ -541,3 +619,43 @@ if __name__ == "__main__":
         model_ = MainCls(param=13, infra={"folder": tmp, "cluster": "local"})  # type: ignore
         assert model_.func() == 26
         assert list(Path(tmp).iterdir())
+
+
+def test_repr_shows_only_non_defaults() -> None:
+    infra = TaskInfra(folder="/tmp/blublu", version="3")
+    rep = repr(infra)
+    assert rep == "TaskInfra(folder='/tmp/blublu', version='3')"
+    # fields equal to their default are hidden even when explicitly set
+    assert repr(TaskInfra(mode="cached")) == "TaskInfra()"
+    # non-default values coming from a class-level default remain visible
+    model = Base(infra={"folder": "/tmp/blublu"})  # type: ignore
+    assert "version='12'" in repr(model.infra)
+
+
+def test_fast_state_no_fallback() -> None:
+    """Catch pydantic upgrades that change PrivateAttr storage."""
+    model = Base(param=1)
+    private = model.infra.__pydantic_private__
+    assert isinstance(private, dict)
+    assert "_state" in private
+
+
+class PruneSub(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="forbid")
+    x: int = 0
+
+
+class PruneCfg(pydantic.BaseModel):
+    infra: TaskInfra = TaskInfra(version="1")
+    sub: PruneSub = PruneSub()
+    opt_sub: PruneSub | None = None
+
+    @infra.apply(exclude_from_cache_uid=("sub.x", "opt_sub.x"))
+    def process(self) -> int:
+        return 0
+
+
+def test_uid_empty_dict_current_convention() -> None:  # for documentation, could evolve
+    cfg = PruneCfg(sub={"x": 9}, opt_sub={"x": 9})  # type: ignore
+    uid_cfg = cfg.infra.config(uid=True, exclude_defaults=True)
+    assert uid_cfg == {"sub": {}, "opt_sub": {}}

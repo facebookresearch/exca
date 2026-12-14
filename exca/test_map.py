@@ -4,7 +4,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-import concurrent.futures
+
 import logging
 import pickle
 import typing as tp
@@ -15,7 +15,7 @@ import pydantic
 import pytest
 
 from . import helpers
-from .map import MapInfra, to_chunks
+from .map import MapInfra
 
 PACKAGE = MapInfra.__module__.split(".", maxsplit=1)[0]
 logging.getLogger(PACKAGE).setLevel(logging.DEBUG)
@@ -78,7 +78,7 @@ def test_map_infra(tmp_path: Path) -> None:
     _ = base.infra.config(uid=False, exclude_defaults=False)
     objs = list(whatever.infra.iter_cached())
     assert not objs
-    out = list(whatever.process([1, 2, 2, 3]))
+    out = list(whatever.process(iter([1, 2, 2, 3])))
     assert [x.shape for x in out] == [(1, 13), (2, 13), (2, 13), (3, 13)]
     path = tmp_path
     uid = f"{__name__}.Whatever.process,1/param1=13-4c541560"
@@ -110,15 +110,19 @@ def test_map_infra_cache_dict_calls(tmp_path: Path) -> None:
     whatever = Whatever(infra={"folder": tmp_path, "cluster": "local"})  # type: ignore
     cd = whatever.infra.cache_dict
     _ = list(whatever.process([1, 2, 3, 4]))
-    assert cd._jsonl_readings == 3
+    assert max(r.readings for r in cd._jsonl_readers.values()) == 1
     whatever = Whatever(infra={"folder": tmp_path, "cluster": "local"})  # type: ignore
     cd = whatever.infra.cache_dict
     _ = list(whatever.process([1]))
-    assert cd._jsonl_readings == 1
+    assert max(r.readings for r in cd._jsonl_readers.values()) == 1
     _ = list(whatever.process([2, 3, 4]))
-    assert cd._jsonl_readings == 1
-    _ = list(whatever.process([5]))
-    assert cd._jsonl_readings == 4
+    assert max(r.readings for r in cd._jsonl_readers.values()) == 1
+    for _ in range(2):
+        _ = list(whatever.process([5]))
+        # +2 reads: _find_missing + inflight cache re-check
+        assert max(r.readings for r in cd._jsonl_readers.values()) == 3
+    _ = list(whatever.process([6]))
+    assert max(r.readings for r in cd._jsonl_readers.values()) == 5
 
 
 def test_missing_yield() -> None:
@@ -139,8 +143,8 @@ def test_map_infra_pickling(tmp_path: Path) -> None:
     assert isinstance(x, np.ndarray)
     string = pickle.dumps(whatever2)
     whatever3 = pickle.loads(string)
-    assert hasattr(whatever2.infra, "_cache_dict")
-    assert not hasattr(whatever3.infra, "_cache_dict")
+    assert whatever2.infra._state.cache_dict is not None
+    assert whatever3.infra._state.cache_dict is None
     assert whatever3.process.__name__ == "_method_override", "Infra not reloaded"
 
 
@@ -151,17 +155,6 @@ def test_find_slurm_job(tmp_path: Path) -> None:
     job = helpers.find_slurm_job(job_id=folder.name, folder=tmp_path)
     assert job is not None
     assert job.uid_config == {"param1": 13}
-
-
-def test_map_infra_perm(tmp_path: Path) -> None:
-    whatever = Whatever(infra={"folder": tmp_path, "permissions": 0o777})  # type: ignore
-    xpfold = whatever.infra.uid_folder()
-    assert xpfold is not None
-    xpfold.mkdir(parents=True)
-    before = xpfold.stat().st_mode
-    _ = list(whatever.process([1, 2, 2, 3]))
-    after = xpfold.stat().st_mode
-    assert after > before
 
 
 def test_map_infra_debug(tmp_path: Path) -> None:
@@ -248,34 +241,6 @@ def test_mode(tmp_path: Path) -> None:
         np.testing.assert_array_equal(newcall, out["force"], err_msg=msg)
 
 
-@pytest.mark.parametrize(
-    "num,max_chunks,min_items_per_chunk,expected",
-    [
-        (12, 5, 4, (4, 4, 4)),
-        (13, 2, 5, (7, 6)),
-        (13, None, 5, (5, 5, 3)),
-    ],
-)
-def test_to_chunks(
-    num: int, max_chunks: int | None, min_items_per_chunk: int, expected: tp.Tuple[int]
-) -> None:
-    data = list(range(num))
-    chunks = to_chunks(
-        data, max_chunks=max_chunks, min_items_per_chunk=min_items_per_chunk
-    )
-    sizes = tuple(len(chunk) for chunk in chunks)
-    assert sizes == expected
-
-
-def test_max_workers() -> None:
-    # existence of _max_worers is used in map.py but not backed by
-    # typing, so let's check it here
-    with concurrent.futures.ProcessPoolExecutor() as p_ex:
-        assert isinstance(p_ex._max_workers, int)  # type: ignore
-    with concurrent.futures.ThreadPoolExecutor() as t_ex:
-        assert isinstance(t_ex._max_workers, int)
-
-
 def test_missing_item_uid() -> None:
     # pylint: disable=unused-variable
     with pytest.raises(TypeError):
@@ -284,7 +249,7 @@ def test_missing_item_uid() -> None:
             infra: MapInfra = MapInfra(version="12")
 
             @infra.apply  # type: ignore
-            def func(self, items: tp.List[int]) -> tp.Iterator[int]:
+            def func(self, items: tp.List[int]) -> tp.Iterator[int]:  # type: ignore
                 yield from items
 
 
@@ -293,3 +258,43 @@ def test_map_infra_recompute_with_no_cache() -> None:
     for _ in range(2):
         out = list(whatever.process([2]))[0]
         assert out.shape == (2, 12)
+
+
+class StringMap(pydantic.BaseModel):
+    infra: MapInfra = MapInfra()
+
+    @infra.apply(item_uid=str, item_uid_max_length=32)
+    def process(self, items: tp.Sequence[str]) -> tp.Iterable[str]:
+        yield from items
+
+
+def test_item_uid_max_length() -> None:
+    cfg = StringMap()
+    string = "Hello world!"
+    out = cfg.infra.item_uid(" ".join([string]) * 64)
+    assert len(out) == 32
+    assert out.startswith("Hello")
+
+
+@pytest.mark.parametrize("keep_in_ram", [True, False])
+def test_no_pydantic_getattr_on_cached_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keep_in_ram: bool
+) -> None:
+    """Ensure the cached hot path never triggers pydantic's __getattr__."""
+    whatever = Whatever(infra={"folder": tmp_path, "keep_in_ram": keep_in_ram})  # type: ignore
+    items = [1, 2, 3]
+    list(whatever.process(items))  # populate cache
+    list(whatever.process(items))  # warm up lazy state
+    calls: list[str] = []
+    original = pydantic.BaseModel.__getattr__  # type: ignore[attr-defined]
+
+    def tracking_getattr(self: tp.Any, item: str) -> tp.Any:
+        calls.append(item)
+        return original(self, item)
+
+    monkeypatch.setattr(pydantic.BaseModel, "__getattr__", tracking_getattr)
+    list(whatever.process(items))
+    assert not calls, f"Hot path triggered __getattr__ for: {calls}"
+    # sanity: verify the patch actually catches PrivateAttr access
+    _ = whatever.infra._infra_method
+    assert calls, "Monkeypatch failed to detect __getattr__"
