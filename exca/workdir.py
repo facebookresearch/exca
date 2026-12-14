@@ -6,6 +6,7 @@
 
 import contextlib
 import datetime
+import filecmp
 import fnmatch
 import importlib
 import logging
@@ -68,7 +69,8 @@ class WorkDir(pydantic.BaseModel):
         if not specified, infra will create one automatically :code:`<infra_uid_folder>/code/<date>-<random_uid>/`.
         The folder is logged so you should be able to see what happened in your stderr/stdout.
         This parameter can be used in particular to store the code in a specific location
-        or reuse workdir from a previous run.
+        or reuse workdir from a previous run. An existing copy is reused as is: if it differs
+        from the current code, this warns, or raises when jobs run in the current process.
     includes: sequence of str
         file name pattern than must be included (recursively)
         folder are always included except if explitely excluded
@@ -82,10 +84,9 @@ class WorkDir(pydantic.BaseModel):
     Notes
     -----
     - Since python privileges current working directory over installed packages,
-      the copied packages should be the one running in the job
-      (be careful there can be a few gotchas, eg: for debug cluster or with no cluster,
-      the import cannot be not reloaded so the current working directory will be used,
-      but that should not make a difference in these cases)
+      the copied packages should be the one running in the job. Jobs running in the
+      current process (no cluster, debug cluster, thread or process pools) keep the code
+      already imported, so the copy is only a record of it.
     - The change of working directory (and possibly the copy) only happens when the
       infra is called for submitting the decorated function. Depending on your code,
       this may not be at the very beginning of your execution.
@@ -134,7 +135,9 @@ class WorkDir(pydantic.BaseModel):
                 self._commits[name] = githash
 
     @contextlib.contextmanager
-    def activate(self, *, base_folder: Path | None = None) -> tp.Iterator[None]:
+    def activate(
+        self, *, base_folder: Path | None = None, in_process: bool = False
+    ) -> tp.Iterator[None]:
         """Activate the working directory. If ``folder`` is unset, it is created
         once under ``base_folder/code/`` and kept for later activations."""
         if self._active:
@@ -164,6 +167,14 @@ class WorkDir(pydantic.BaseModel):
                     out.parent.mkdir(exist_ok=True, parents=True)
                     shutil.copyfile(path, out, follow_symlinks=True)
                 logger.info("Copied %s to %s", path, out)
+            elif changed := _changed_files(path, out, ignore):
+                msg = (
+                    f"Code copy {out} differs from {path} for {len(changed)} file(s) "
+                    f"(eg: {changed[:3]}): delete it or use another workdir.folder"
+                )
+                if in_process:
+                    raise RuntimeError(f"{msg}\n(jobs run in this process, not the copy)")
+                logger.warning("%s\n(jobs will run the copy)", msg)
         if self._commits:
             string: str = _yaml.safe_dump(self._commits)
             fp = folder / "git-hashes.log"
@@ -242,3 +253,21 @@ class Ignore:
         for exclude in self.excludes:
             included -= set(fnmatch.filter(included, exclude))
         return set(names) - included
+
+
+def _changed_files(source: Path, copy: Path, ignore: Ignore) -> list[str]:
+    """Relative paths of the files added, removed or modified in source since copy"""
+    if source.is_file():
+        return [] if filecmp.cmp(source, copy) else [source.name]
+    found: list[set[Path]] = []
+    for root in (source, copy):
+        files = set()
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+            ignored = ignore(dirpath, dirnames + filenames)
+            dirnames[:] = [d for d in dirnames if d not in ignored]
+            rel = Path(dirpath).relative_to(root)
+            files |= {rel / f for f in filenames if f not in ignored}
+        found.append(files)
+    src, cpy = found
+    modified = {f for f in src & cpy if not filecmp.cmp(source / f, copy / f)}
+    return sorted(str(f) for f in (src ^ cpy) | modified)

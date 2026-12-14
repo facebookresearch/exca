@@ -130,7 +130,9 @@ class SubmititMixin(pydantic.BaseModel):
                     "only cluster=None works without folder"
                 )
             if self.workdir is not None and self.workdir.folder is None:
-                raise ValueError("Workdir requires a folder")
+                raise ValueError(
+                    "Workdir requires a folder (infra.folder or workdir.folder)"
+                )
         if self.tasks_per_node > 1 and not self.slurm_use_srun:
             if self.cluster in ["slurm", "auto"]:
                 msg = "Currently you must set slurm_use_srun=True if tasks_per_node > 1\n"
@@ -207,16 +209,19 @@ class SubmititMixin(pydantic.BaseModel):
         if not isinstance(self, base.BaseInfra):
             raise RuntimeError("SubmititMixin should be set a BaseInfra mixin")
         with contextlib.ExitStack() as estack:
-            if self.executor is not None:
+            if self.cluster in SUBMITIT_EXECUTORS:  # submissions only
                 estack.enter_context(submitit.helpers.clean_env())
             if self.workdir is not None:
+                base_folder = None
                 uid_folder = self.uid_folder()
-                if self.folder is None or uid_folder is None:
-                    raise ValueError("Workdir requires a folder")
-                # default to first sub-directory
-                parts = uid_folder.relative_to(self.folder).parts
-                base_folder = Path(self.folder) / parts[0]
-                estack.enter_context(self.workdir.activate(base_folder=base_folder))
+                if self.folder is not None and uid_folder is not None:
+                    # default to first sub-directory
+                    parts = uid_folder.relative_to(self.folder).parts
+                    base_folder = Path(self.folder) / parts[0]
+                in_process = self.cluster not in ("auto", "local", "slurm")
+                estack.enter_context(
+                    self.workdir.activate(base_folder=base_folder, in_process=in_process)
+                )
             base_dump: tp.Any = None
             if self.conda_env is not None:
                 base_dump = submitit_utils.cloudpickle_dump

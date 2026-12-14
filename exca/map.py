@@ -326,8 +326,7 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
             items = next(iter(kwargs.values()))
         # specific function for thread and process pool executors
         if self.cluster in [None, "threadpool", "processpool"]:
-            with self._work_env():
-                return self._method_override_futures(items)
+            return self._method_override_futures(items)
         uid_func = imethod.item_uid
         # we need to keep order for output:
         uid_items = [(uid_func(item), item) for item in items]
@@ -408,7 +407,10 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
             # avoid processing same files at same time if several jobs overlap
             np.random.shuffle(missing)
             reg = self._inflight_registry()
-            with inflight.inflight_session(reg, [k for k, _ in missing]) as claim:
+            with (
+                inflight.inflight_session(reg, [k for k, _ in missing]) as claim,
+                self._work_env(),
+            ):
                 missing = self._recheck_after_wait(missing, claim)
                 if pool is None and missing:
                     msg = "Computing %s missing items"
