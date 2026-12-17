@@ -50,6 +50,8 @@ class Whatever(pydantic.BaseModel):
 def test_task_infra_with_no_folder() -> None:
     whatever = Whatever(param1=13)
     assert whatever.process() == 26
+    whatever = Whatever(param1=13, infra1={"tasks_per_node": None})  # type: ignore
+    assert whatever.process() == 26, "None: submitit's default"
     with pytest.raises(ValueError):
         _ = Whatever(param1=13, infra1={"cluster": "debug"})  # type: ignore
 
