@@ -72,10 +72,9 @@ class _AnnotatedBatch:
                 self.n_out += 1
                 yield result
         except Exception as e:
-            e.add_note(f"  -> in {self.call.step!r}")
-            positions = range(self.n_out, self.n_in)
-            if positions:
-                e._inflight_positions = positions  # type: ignore[attr-defined]
+            if not hasattr(e, "_inflight_positions"):  # else raised upstream
+                e.add_note(f"  -> in {self.call.step!r}")
+                e._inflight_positions = range(self.n_out, self.n_in)  # type: ignore[attr-defined]
             raise
         if self.n_out < self._expected:
             raise BatchProtocolError(
