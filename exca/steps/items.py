@@ -41,7 +41,8 @@ class BatchProtocolError(RuntimeError):
 class _AnnotatedBatch:
     """Wraps ``step._run_batch`` with consumption tracking, yield validation, and error annotation.
 
-    On error, ``_inflight_positions`` contains the consumed-but-not-yielded positions.
+    On an error raised by the step, ``_inflight_positions`` contains its
+    consumed-but-not-yielded positions; errors raised upstream pass through untouched.
     """
 
     def __init__(
@@ -52,11 +53,16 @@ class _AnnotatedBatch:
         self._expected = size
         self.uids = uids
         self.n_in = self.n_out = 0
+        self._upstream_error: Exception | None = None
 
     def _tracked(self) -> tp.Iterator[tp.Any]:
-        for value in self._values:
-            self.n_in += 1
-            yield value
+        try:
+            for value in self._values:
+                self.n_in += 1
+                yield value
+        except Exception as e:
+            self._upstream_error = e
+            raise
 
     def __iter__(self) -> tp.Iterator[tp.Any]:
         try:
@@ -72,10 +78,10 @@ class _AnnotatedBatch:
                 self.n_out += 1
                 yield result
         except Exception as e:
-            e.add_note(f"  -> in {self.call.step!r}")
-            positions = range(self.n_out, self.n_in)
-            if positions:
-                e._inflight_positions = positions  # type: ignore[attr-defined]
+            if e is not self._upstream_error:
+                e.add_note(f"  -> in {self.call.step!r}")
+                # even if empty: overrides positions a nested run left on e
+                e._inflight_positions = range(self.n_out, self.n_in)  # type: ignore[attr-defined]
             raise
         if self.n_out < self._expected:
             raise BatchProtocolError(

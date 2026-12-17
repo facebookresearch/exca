@@ -722,7 +722,7 @@ def test_run_batch_cannot_yield_before_consuming() -> None:
 
 
 class _GroupedMult(Step):
-    """Consumes inputs in groups, multiplies by 10."""
+    """Consumes inputs in groups, multiplies by 10; fails on ``fail_value`` in a nested run."""
 
     _CALLS: tp.ClassVar[list[list[int]]] = []
     group_size: int = 2
@@ -732,7 +732,7 @@ class _GroupedMult(Step):
         it = iter(values)
         while group := list(itertools.islice(it, self.group_size)):
             if self.fail_value in group:
-                raise ValueError("boom")
+                conftest.Add(fail_on="all").run()
             self._CALLS.append(group)
             for v in group:
                 yield v * 10
@@ -742,16 +742,25 @@ class _GroupedMult(Step):
 def test_batch_error_inflight_uids(tmp_path: Path, with_infra: bool) -> None:
     infra: tp.Any = {"backend": "Cached", "folder": tmp_path} if with_infra else None
     step = _GroupedMult(group_size=2, fail_value=3, infra=infra)
-    with pytest.raises(ValueError, match="boom") as exc_info:
+    with pytest.raises(ValueError, match="Triggered") as exc_info:
         list(step.run_many([1, 2, 3, 4, 5, 6]))
     inflight = getattr(exc_info.value, "_inflight_uids", [])
     assert len(inflight) == 2 * with_infra, inflight
+    steps = [_GroupedMult(group_size=2, fail_value=3), _GroupedMult(group_size=3)]
+    chain = Chain(steps=steps, infra=infra)
+    with pytest.raises(ValueError, match="Triggered") as exc_info:
+        list(chain.run_many([1, 2, 3, 4, 5, 6]))
+    expected = [identity.materialize_uid(chain, v) for v in (3, 4)] * with_infra
+    inflight = getattr(exc_info.value, "_inflight_uids", [])
+    assert inflight == expected, (
+        "items of the failing step, not those held downstream nor a nested run's"
+    )
 
 
 def test_batch_error_inflight_uids_with_duplicates(tmp_path: Path) -> None:
     infra: tp.Any = {"backend": "Cached", "folder": tmp_path}
     step = _GroupedMult(group_size=2, fail_value=3, infra=infra)
-    with pytest.raises(ValueError, match="boom") as exc_info:
+    with pytest.raises(ValueError, match="Triggered") as exc_info:
         list(step.run_many([1, 2, 1, 3, 4]))
     expected = [identity.materialize_uid(step, v) for v in (3, 4)]
     assert exc_info.value._inflight_uids == expected  # type: ignore[attr-defined]
