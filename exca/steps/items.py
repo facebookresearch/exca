@@ -80,6 +80,7 @@ class _AnnotatedBatch:
         except Exception as e:
             if e is not self._upstream_error:
                 e.add_note(f"  -> in {self.call.step!r}")
+                # even if empty: overrides positions a nested run left on e
                 e._inflight_positions = range(self.n_out, self.n_in)  # type: ignore[attr-defined]
             raise
         if self.n_out < self._expected:
