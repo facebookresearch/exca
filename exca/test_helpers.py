@@ -50,7 +50,7 @@ def test_with_infra(tmp_path: Path) -> None:
 
 
 # pylint: disable=unused-argument
-def func(a: int, *, b: int = 12) -> None:
+def func(a: int, *, b: float = 12.0) -> None:
     pass
 
 
