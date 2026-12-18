@@ -190,7 +190,8 @@ def validate_kwargs(func: tp.Callable[..., tp.Any], kwargs: dict[str, tp.Any]) -
     for name, val in kwargs.items():
         if name in params:  # in case of **kwargs, it may not exist
             annot = params[name].annotation
-            if annot in (bool, str, int, float) and not isinstance(val, annot):
+            expected = (int, float) if annot is float else annot
+            if annot in (bool, str, int, float) and not isinstance(val, expected):
                 msg = f"Wrong type {type(val)} for {name!r} in {func} (expected {annot})"
                 raise TypeError(msg)
 
