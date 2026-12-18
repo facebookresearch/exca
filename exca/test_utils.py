@@ -673,6 +673,7 @@ def test_short_item_uid_idempotent(length: int) -> None:
         (12, 5, 4, (4, 4, 4)),
         (13, 2, 5, (7, 6)),
         (13, None, 5, (5, 5, 3)),
+        (9, 6, 1, (2, 2, 2, 2, 1)),  # not a 6th, empty chunk
     ],
 )
 def test_to_chunks(

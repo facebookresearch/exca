@@ -175,9 +175,8 @@ def to_chunks(
         len(items) if max_chunks is None else max_chunks,
         math.ceil(len(items) / max(1, min_items_per_chunk)),
     )
-    splits = max(1, splits)
-    per = math.ceil(len(items) / splits)
-    return [items[k * per : (k + 1) * per] for k in range(splits)]
+    per = math.ceil(len(items) / max(1, splits))
+    return [items[k : k + per] for k in range(0, len(items), per)]
 
 
 def make_pool_executor(pool: str, max_workers: int) -> futures.Executor:
