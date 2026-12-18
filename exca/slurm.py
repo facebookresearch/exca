@@ -190,7 +190,7 @@ class SubmititMixin(pydantic.BaseModel):
                 raise RuntimeError(f"Cannot set python executable on {executor=}")
 
             sub.python = str(pythonpath)  # type: ignore
-        if self.job_name is None and executor is not None:
+        if self.job_name is None:
             if isinstance(self, base.BaseInfra):
                 cname = self._obj.__class__.__name__
                 name = cname + self.uid().split(cname, maxsplit=1)[-1]  # shorter uid
@@ -198,8 +198,6 @@ class SubmititMixin(pydantic.BaseModel):
         return executor
 
     def _log_path(self) -> Path:
-        if self.logs is None:
-            raise RuntimeError("No log path provided")
         return Path(str(self.logs).replace("{user}", getpass.getuser()))
 
     @contextlib.contextmanager
