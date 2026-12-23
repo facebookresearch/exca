@@ -4,12 +4,6 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Shared test fixtures and step classes for steps module tests.
-
-Test guidelines live in .cursor/rules/testing.mdc (general) and
-.cursor/rules/steps-testing.mdc (steps-specific conventions).
-"""
-
 import random
 import typing as tp
 from pathlib import Path
