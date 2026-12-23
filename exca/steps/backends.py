@@ -158,7 +158,6 @@ class _StepCache:
         if paths.step_folder.exists():
             with errors.ErrorRegistry(paths.step_folder) as ereg:
                 ereg.clear(uids)
-        self.configs_written = False
 
 
 class LookupHandle:
@@ -294,9 +293,13 @@ class RunContext:
         """Per-item persistent folder, created on call when available.
 
         Available when this step or an enclosing one (up to ``outer_step``) caches;
-        uncached steps computed within that cached step share it. Kept across killed
-        runs, deleted by ``clear_cache()``, ``mode="force"`` and ``mode="retry"`` of a
-        failed item; callers own synchronization and validation of its files.
+        uncached steps computed within that cached step share it.
+
+        exca deletes it only on ``clear_cache()`` and ``mode="force"``: it persists
+        across killed and failed runs (including ``mode="retry"``), so ``_run`` can
+        resume from its files. To always start from scratch, ``_run`` should empty it
+        first (e.g. ``shutil.rmtree`` then ``mkdir``). exca neither locks it nor
+        checks its files.
 
         Parameters
         ----------
@@ -611,13 +614,14 @@ class CacheDispatch:
         mode, step_uid = task.runner.mode, task.cache.paths.step_uid
         pending = task.cache.pending(task.items.uids, mode)
         inflight.after_wait_log(step_uid, len(task.items.uids), len(pending))
-        retry_count = sum(status == "error" for status in pending.values())
-        if retry_count:
-            logger.warning("Retrying %s failed items for %s", retry_count, step_uid)
-        clear_uids = [
-            uid for uid, status in pending.items() if mode == "force" or status == "error"
-        ]
-        task.cache.clear(clear_uids)
+        failed = [uid for uid, status in pending.items() if status == "error"]
+        if failed:
+            logger.warning("Retrying %s failed items for %s", len(failed), step_uid)
+        if mode == "force":
+            task.cache.clear(pending)
+        elif failed:  # retry: keeps their run folders
+            with errors.ErrorRegistry(task.cache.paths.step_folder) as ereg:
+                ereg.clear(failed)
         if not pending:
             return None
         return task.select(list(pending))

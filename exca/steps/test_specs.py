@@ -308,8 +308,7 @@ def test_fail_fast_partial_cache(tmp_path: Path) -> None:
     assert result == [11, 12, 13, 14, 15]
     assert 3 in retried.calls
     assert first_cached.isdisjoint(set(retried.calls)), "cached items must not recompute"
-    assert not run_folder.exists(), "retry deletes the failed item's run folder"
-    run_folder.mkdir(parents=True)
+    assert run_folder.exists(), "retry keeps the failed item's run folder to resume"
     retried.lookup(3).clear_cache()
     assert not run_folder.exists(), "clear_cache deletes it"
     run_folder.mkdir(parents=True)
