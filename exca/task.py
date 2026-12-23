@@ -256,6 +256,8 @@ class TaskInfra(base.BaseInfra, slurm.SubmititMixin):
             if self._effective_mode == "force":
                 to_clear.extend(["running", "completed"])
             for st in to_clear:
+                if not statuses[st]:
+                    continue
                 _ = [i.clear_job() for i in statuses[st]]  # type: ignore[func-returns-value]
                 msg = "Clearing %s %s jobs (infra.mode=%s)"
                 logger.warning(msg, len(statuses[st]), st, self.mode)
