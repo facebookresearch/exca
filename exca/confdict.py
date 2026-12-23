@@ -557,7 +557,7 @@ class ConfDict(dict[str, tp.Any], metaclass=_ConfDictMeta):
     @classmethod
     def from_args(cls, args: list[str]) -> tp.Self:
         """Parses a list of Bash-style arguments (e.g., --key=value) into a ConfDict.
-        typically used as :code:`MyConfig(**ConfDict(sys.argv[1:]))`
+        typically used as :code:`MyConfig(**ConfDict.from_args(sys.argv[1:]))`
         This method supports sub-arguments eg: :code:`--optimizer.lr=0.01`
         """
         if not all(arg.startswith("--") and "=" in arg for arg in args):
