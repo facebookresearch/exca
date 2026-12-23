@@ -713,19 +713,11 @@ def temporary_save_path(filepath: Path | str, replace: bool = True) -> tp.Iterat
     Yields
     ------
     Path
-        a temporary path to save the data, that will be renamed to the
-        final filepath when leaving the context (except if filepath
-        already exists and no_override is True)
-
-    Note
-    ----
-    The temporary path is the provided path appended with .save_tmp
+        a temporary path to save the data, renamed to filepath when leaving the
+        context (removed instead if filepath already exists and replace is False)
     """
     filepath = Path(filepath)
     tmppath = filepath.with_name(f"save-tmp-{uuid.uuid4().hex[:8]}-{filepath.name}")
-    if tmppath.exists():
-        raise RuntimeError("A temporary saved file already exists.")
-        # moved preexisting file to another location (deletes at context exit)
     try:
         yield tmppath
     except Exception:
