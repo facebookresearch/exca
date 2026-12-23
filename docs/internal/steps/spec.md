@@ -162,7 +162,7 @@ that present a single interface but internally run a pipeline.
 | `cached` | Return cached result if exists, else compute and cache |
 | `force` | Clear cache, recompute, cache (propagates downstream in chains) |
 | `read-only` | Return cached result, raise error if not cached |
-| `retry` | Return cached if success, clear and recompute if error |
+| `retry` | Return cached if success, recompute if error (run folder kept) |
 
 ## Usage Examples
 

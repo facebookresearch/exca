@@ -294,9 +294,9 @@ class RunContext:
 
         Available when this step or an enclosing one (up to ``outer_step``) caches;
         uncached steps computed within that cached step share it. Kept across killed
-        and failed runs, so ``mode="retry"`` resumes from it (clear it at start to
-        never resume); deleted by ``clear_cache()`` and ``mode="force"``. Callers own
-        synchronization and validation of its files.
+        and failed runs, so a step can resume from it on ``mode="retry"`` (clear it at
+        start to never resume); deleted by ``clear_cache()`` and ``mode="force"``.
+        Callers own synchronization and validation of its files.
 
         Parameters
         ----------
