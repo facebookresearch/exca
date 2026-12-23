@@ -124,9 +124,9 @@ class _StepCache:
                 _CachedEntry.lookup(cd, uid).result()  # loads + re-raises
         return pending
 
-    def clear(self, uids: tp.Iterable[str]) -> None:
-        """Drop everything cached for these uids (cd rows, error rows and run
-        folders)."""
+    def clear(self, uids: tp.Iterable[str], run_folders: bool = True) -> None:
+        """Drop what is cached for these uids: cd rows, error rows and, if
+        *run_folders*, run folders."""
         uids = list(dict.fromkeys(uids))
         if not uids:
             return
@@ -146,7 +146,7 @@ class _StepCache:
             except Exception as e:
                 logger.warning("Failed to cancel %s%s: %s", paths.step_uid, uids, e)
         # first: a mid-clear crash must not leave a run folder to resume
-        for uid in uids:
+        for uid in uids if run_folders else ():
             with contextlib.suppress(FileNotFoundError):
                 shutil.rmtree(paths.run_folder(uid))
         # Success first → a mid-clear crash leaves a recoverable cached
@@ -295,8 +295,9 @@ class RunContext:
 
         Available when this step or an enclosing one (up to ``outer_step``) caches;
         uncached steps computed within that cached step share it. Kept across killed
-        runs, deleted by ``clear_cache()``, ``mode="force"`` and ``mode="retry"`` of a
-        failed item; callers own synchronization and validation of its files.
+        and failed runs, so ``mode="retry"`` resumes from it (clear it at start to
+        never resume); deleted by ``clear_cache()`` and ``mode="force"``. Callers own
+        synchronization and validation of its files.
 
         Parameters
         ----------
@@ -611,13 +612,13 @@ class CacheDispatch:
         mode, step_uid = task.runner.mode, task.cache.paths.step_uid
         pending = task.cache.pending(task.items.uids, mode)
         inflight.after_wait_log(step_uid, len(task.items.uids), len(pending))
-        retry_count = sum(status == "error" for status in pending.values())
-        if retry_count:
-            logger.warning("Retrying %s failed items for %s", retry_count, step_uid)
-        clear_uids = [
-            uid for uid, status in pending.items() if mode == "force" or status == "error"
-        ]
-        task.cache.clear(clear_uids)
+        failed = [uid for uid, status in pending.items() if status == "error"]
+        if failed:
+            logger.warning("Retrying %s failed items for %s", len(failed), step_uid)
+        if mode == "force":
+            task.cache.clear(pending)
+        else:  # retry
+            task.cache.clear(failed, run_folders=False)
         if not pending:
             return None
         return task.select(list(pending))
