@@ -124,9 +124,13 @@ def test_workdir_log_commit(tmp_path: Path, caplog: pytest.LogCaptureFixture) ->
     assert "Current git hash" in caplog.records[0].message
     with wd.activate():
         assert Path("git-hashes.log").read_text("utf8").startswith("repo: ")
+    untracked = script.with_name("untracked.py")
+    untracked.touch()
+    with pytest.raises(subprocess.CalledProcessError, match="ls-files"):
+        workdir.WorkDir(**config | {"copied": [script, untracked]})
     script.write_text("x = 2", encoding="utf8")
-    git("add", ".")
-    with pytest.raises(subprocess.CalledProcessError):  # staged but not committed
+    git("add", script.name)
+    with pytest.raises(subprocess.CalledProcessError, match="diff"):  # staged
         workdir.WorkDir(**config)
 
 

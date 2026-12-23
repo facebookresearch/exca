@@ -76,8 +76,9 @@ class WorkDir(pydantic.BaseModel):
     excludes: sequence of str
         file/folder name pattern than mush be excluded
     log_commit: bool
-        if True, raises if current working directory is in a git repository
-        with uncommitted changes and logs commit otherwise
+        if True, logs the commit of the git repositories of the copied paths, and raises
+        if they have uncommitted changes or if a copied file is untracked (untracked files
+        within copied folders are not detected)
 
     Notes
     -----
@@ -122,6 +123,9 @@ class WorkDir(pydantic.BaseModel):
                     folder = subprocess.check_output(cmd, shell=False, cwd=cwd)
                 except subprocess.SubprocessError:  # not a git repository
                     continue
+                if p.is_file():  # untracked files are not in git diff
+                    cmd = ["git", "ls-files", "--error-unmatch", p.name]
+                    subprocess.check_output(cmd, shell=False, cwd=cwd)
                 name = Path(folder.decode("utf8").strip()).name
                 if name in self._commits:
                     continue
