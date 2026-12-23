@@ -248,9 +248,9 @@ def test_config_files_and_consistency(tmp_path: Path) -> None:
     assert (step_folder / "full-uid.yaml").read_text("utf8") == expected_uid
     assert (step_folder / "config.yaml").exists()
 
-    # Inconsistent uid.yaml raises error
+    # Inconsistent uid.yaml raises error (checked once per step object)
     (step_folder / "uid.yaml").write_text("- type: Mult\n  coeff: 999.0\n")
-    step.lookup(10.0).clear_cache()
+    step = conftest.Mult(coeff=3.0, infra=backends.Cached(folder=tmp_path))
     with pytest.raises(RuntimeError, match="Inconsistent uid config"):
         step.run(10.0)
 

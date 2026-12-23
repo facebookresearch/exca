@@ -124,9 +124,9 @@ class _StepCache:
                 _CachedEntry.lookup(cd, uid).result()  # loads + re-raises
         return pending
 
-    def clear(self, uids: tp.Iterable[str], run_folders: bool = True) -> None:
-        """Drop what is cached for these uids: cd rows, error rows and, if
-        *run_folders*, run folders."""
+    def clear(self, uids: tp.Iterable[str]) -> None:
+        """Drop everything cached for these uids (cd rows, error rows and run
+        folders)."""
         uids = list(dict.fromkeys(uids))
         if not uids:
             return
@@ -146,7 +146,7 @@ class _StepCache:
             except Exception as e:
                 logger.warning("Failed to cancel %s%s: %s", paths.step_uid, uids, e)
         # first: a mid-clear crash must not leave a run folder to resume
-        for uid in uids if run_folders else ():
+        for uid in uids:
             with contextlib.suppress(FileNotFoundError):
                 shutil.rmtree(paths.run_folder(uid))
         # Success first → a mid-clear crash leaves a recoverable cached
@@ -158,7 +158,6 @@ class _StepCache:
         if paths.step_folder.exists():
             with errors.ErrorRegistry(paths.step_folder) as ereg:
                 ereg.clear(uids)
-        self.configs_written = False
 
 
 class LookupHandle:
@@ -617,8 +616,9 @@ class CacheDispatch:
             logger.warning("Retrying %s failed items for %s", len(failed), step_uid)
         if mode == "force":
             task.cache.clear(pending)
-        else:  # retry
-            task.cache.clear(failed, run_folders=False)
+        elif failed:  # retry: keeps their run folders
+            with errors.ErrorRegistry(task.cache.paths.step_folder) as ereg:
+                ereg.clear(failed)
         if not pending:
             return None
         return task.select(list(pending))
