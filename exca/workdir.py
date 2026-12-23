@@ -134,10 +134,8 @@ class WorkDir(pydantic.BaseModel):
                 subprocess.check_call(cmd, shell=False, cwd=cwd)
                 # get git hash
                 cmd = ["git", "rev-parse", "--short", "HEAD"]
-                githash = subprocess.check_output(cmd, shell=False, cwd=cwd).decode(
-                    "utf8"
-                )
-                githash = githash.strip()
+                out = subprocess.check_output(cmd, shell=False, cwd=cwd)
+                githash = out.decode("utf8").strip()
                 logger.info("Current git hash for %s is %s", name, githash)
                 self._commits[name] = githash
 
