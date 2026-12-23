@@ -297,8 +297,9 @@ class RunContext:
 
         exca deletes it only on ``clear_cache()`` and ``mode="force"``: it persists
         across killed and failed runs (including ``mode="retry"``), so ``_run`` can
-        resume from its files. To always start from scratch, ``_run`` empties it
-        first. exca neither locks it nor checks its files.
+        resume from its files. To always start from scratch, ``_run`` should empty it
+        first (e.g. ``shutil.rmtree`` then ``mkdir``). exca neither locks it nor
+        checks its files.
 
         Parameters
         ----------
