@@ -115,20 +115,24 @@ class WorkDir(pydantic.BaseModel):
                 raise ValueError(f"Parent directory of {self.folder} must exist")
         if self.log_commit:
             for p in self._paths:
+                cwd = p if p.is_dir() else p.parent
                 # get name
                 cmd = ["git", "rev-parse", "--show-toplevel"]
                 try:
-                    folder = subprocess.check_output(cmd, shell=False, cwd=p)
+                    folder = subprocess.check_output(cmd, shell=False, cwd=cwd)
                 except subprocess.SubprocessError:  # not a git repository
                     continue
                 name = Path(folder.decode("utf8").strip()).name
                 if name in self._commits:
                     continue
                 # check committed
-                subprocess.check_call(["git", "diff", "--exit-code"], shell=False, cwd=p)
+                cmd = ["git", "diff", "--exit-code", "HEAD"]
+                subprocess.check_call(cmd, shell=False, cwd=cwd)
                 # get git hash
                 cmd = ["git", "rev-parse", "--short", "HEAD"]
-                githash = subprocess.check_output(cmd, shell=False, cwd=p).decode("utf8")
+                githash = subprocess.check_output(cmd, shell=False, cwd=cwd).decode(
+                    "utf8"
+                )
                 githash = githash.strip()
                 logger.info("Current git hash for %s is %s", name, githash)
                 self._commits[name] = githash
