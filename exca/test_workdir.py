@@ -9,6 +9,7 @@ import os
 import stat
 import subprocess
 import sys
+import typing as tp
 from pathlib import Path
 
 import pytest
@@ -105,16 +106,32 @@ def test_double_workdir(tmp_path: Path) -> None:
     assert fp == fp2
 
 
-def test_workdir_clean_repo(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    # raises if not clean:
-    wd = workdir.WorkDir(folder=tmp_path, log_commit=True, copied=[Path(__file__).parent])
+def test_workdir_log_commit(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    script = tmp_path / "repo" / "script.py"
+    script.parent.mkdir()
+    script.write_text("x = 1", encoding="utf8")
+
+    def git(*args: str) -> None:
+        user = ["-c", "user.name=test", "-c", "user.email=test@test.com"]
+        subprocess.check_call(["git", *user, *args], cwd=script.parent)
+
+    git("init")
+    git("add", ".")
+    git("commit", "-m", "init")
+    config: tp.Any = dict(folder=tmp_path / "code", log_commit=True, copied=[script])
+    wd = workdir.WorkDir(**config)
     assert len(caplog.records) == 1
     assert "Current git hash" in caplog.records[0].message
-    # _commits keyed by source repo's top-level dir name
-    repo = Path(__file__).parents[1].name
-    assert repo in wd._commits
     with wd.activate():
-        assert Path("git-hashes.log").read_text("utf8").startswith(repo)
+        assert Path("git-hashes.log").read_text("utf8").startswith("repo: ")
+    untracked = script.with_name("untracked.py")
+    untracked.touch()
+    with pytest.raises(subprocess.CalledProcessError, match="ls-files"):
+        workdir.WorkDir(**config | {"copied": [script, untracked]})
+    script.write_text("x = 2", encoding="utf8")
+    git("add", script.name)
+    with pytest.raises(subprocess.CalledProcessError, match="diff"):  # staged
+        workdir.WorkDir(**config)
 
 
 @pytest.mark.parametrize("project", ("excatest-install", "excatest"))

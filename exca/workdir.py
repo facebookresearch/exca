@@ -76,8 +76,9 @@ class WorkDir(pydantic.BaseModel):
     excludes: sequence of str
         file/folder name pattern than mush be excluded
     log_commit: bool
-        if True, raises if current working directory is in a git repository
-        with uncommitted changes and logs commit otherwise
+        if True, logs the commit of the git repositories of the copied paths, and raises
+        if they have uncommitted changes or if a copied file is untracked (untracked files
+        within copied folders are not detected)
 
     Notes
     -----
@@ -115,21 +116,26 @@ class WorkDir(pydantic.BaseModel):
                 raise ValueError(f"Parent directory of {self.folder} must exist")
         if self.log_commit:
             for p in self._paths:
+                cwd = p if p.is_dir() else p.parent
                 # get name
                 cmd = ["git", "rev-parse", "--show-toplevel"]
                 try:
-                    folder = subprocess.check_output(cmd, shell=False, cwd=p)
+                    folder = subprocess.check_output(cmd, shell=False, cwd=cwd)
                 except subprocess.SubprocessError:  # not a git repository
                     continue
+                if p.is_file():  # untracked files are not in git diff
+                    cmd = ["git", "ls-files", "--error-unmatch", p.name]
+                    subprocess.check_output(cmd, shell=False, cwd=cwd)
                 name = Path(folder.decode("utf8").strip()).name
                 if name in self._commits:
                     continue
                 # check committed
-                subprocess.check_call(["git", "diff", "--exit-code"], shell=False, cwd=p)
+                cmd = ["git", "diff", "--exit-code", "HEAD"]
+                subprocess.check_call(cmd, shell=False, cwd=cwd)
                 # get git hash
                 cmd = ["git", "rev-parse", "--short", "HEAD"]
-                githash = subprocess.check_output(cmd, shell=False, cwd=p).decode("utf8")
-                githash = githash.strip()
+                out = subprocess.check_output(cmd, shell=False, cwd=cwd)
+                githash = out.decode("utf8").strip()
                 logger.info("Current git hash for %s is %s", name, githash)
                 self._commits[name] = githash
 
