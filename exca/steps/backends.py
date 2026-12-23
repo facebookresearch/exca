@@ -292,12 +292,14 @@ class RunContext:
     def folder(self, item_uid: str | None = None) -> Path:
         """Per-item persistent folder, created on call when available.
 
-        - available when this step or an enclosing one (up to ``outer_step``)
-          caches; uncached steps computed within that cached step share it
-        - kept across killed and failed runs: a step can resume from it, e.g. on
-          ``mode="retry"``, or clear it at start to never resume
-        - deleted by ``clear_cache()`` and ``mode="force"``
-        - callers own synchronization and validation of its files
+        Available when this step or an enclosing one (up to ``outer_step``) caches;
+        uncached steps computed within that cached step share it.
+
+        Its files survive killed and failed runs, so the step can resume from them,
+        e.g. on ``mode="retry"``; a step that must start fresh deletes them first.
+        ``clear_cache()`` and ``mode="force"`` delete the folder.
+
+        Callers own synchronization and validation of its files.
 
         Parameters
         ----------
