@@ -5,7 +5,6 @@
 ### Other
 
 - `steps`: `mode="retry"` keeps a failed item's `Step._run_context().folder()`, so the step can resume from it as after a kill. [#387]
-- `TaskInfra.job_array`: `mode="retry"`/`"force"` are no longer ignored when the array contains the task it is called on. [#393]
 
 ## 0.6.2 - 26-11-30
 
