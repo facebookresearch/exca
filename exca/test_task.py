@@ -380,17 +380,22 @@ def test_mode(tmp_path: Path) -> None:
     assert out2[2] == out2[3], "Did not cache"
 
 
-def test_mode_with_array(tmp_path: Path) -> None:
-    cfg = RandMode(infra={"folder": tmp_path, "mode": "force", "cluster": "local"})  # type: ignore
+@pytest.mark.parametrize("cluster", (None, "local"))
+def test_mode_with_array(tmp_path: Path, cluster: str | None) -> None:
+    cfg = RandMode(
+        param=3,
+        infra={"folder": tmp_path, "mode": "force", "cluster": cluster},  # type: ignore
+    )
     cfgs = [
         cfg.infra.clone_obj({"param": k + 1, "infra.cluster": None}) for k in range(3)
     ]
     out = [c.process() for c in cfgs]
     # batch it
     assert cfg.infra.mode == "force"
-    params = {"infra.cluster": "local", "infra.mode": "force"}
+    params = {"infra.cluster": cluster, "infra.mode": "force"}
     with cfg.infra.job_array() as tasks:
-        tasks.extend([c.infra.clone_obj(params) for c in cfgs])
+        tasks.extend([c.infra.clone_obj(params) for c in cfgs[:2]])
+        tasks.append(cfg)  # same task as cfgs[2]
         # t.infra.mode is actually unnecessary cos using cfg.infra.mode
         assert all(t.infra.mode == "force" for t in tasks)
     out2 = [c.process() for c in tasks]
