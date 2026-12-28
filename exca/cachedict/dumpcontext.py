@@ -84,7 +84,7 @@ def _ensure_optional_defaults() -> None:
                 continue
             if obj not in DumpContext.TYPE_DEFAULTS:
                 DumpContext.TYPE_DEFAULTS[obj] = DumpContext.HANDLERS[handler_name]
-        del _OPTIONAL_DEFAULTS[mod_name]
+        _OPTIONAL_DEFAULTS.pop(mod_name, None)  # other threads may have popped it
 
 
 @dataclasses.dataclass
@@ -270,7 +270,8 @@ class DumpContext:
     def _find_handler(cls, type_: type) -> tp.Any | None:
         _ensure_optional_defaults()
         try:
-            for supported, handler in cls.TYPE_DEFAULTS.items():
+            # copy: other threads may register defaults during the loop
+            for supported, handler in list(cls.TYPE_DEFAULTS.items()):
                 if issubclass(type_, supported):
                     return handler
         except TypeError:
