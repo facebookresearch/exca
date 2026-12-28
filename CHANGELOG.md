@@ -5,7 +5,7 @@
 ### Other
 
 - `steps`: `mode="retry"` keeps a failed item's `Step._run_context().folder()`, so the step can resume from it as after a kill. [#387]
-- `CacheDict`: writing from several threads no longer crashes intermittently (`KeyError` or `RuntimeError: dictionary changed size during iteration`).
+- `CacheDict`: writing from several threads no longer crashes intermittently (`KeyError` or `RuntimeError: dictionary changed size during iteration`). [#392]
 
 ## 0.6.2 - 26-11-30
 
