@@ -117,6 +117,7 @@ class CacheDict(tp.Generic[X]):
         self._key_info: dict[str, DumpInfo] = {}
         # keys to remove from the files -> thread doing it when leaving write()
         self._deleted: dict[str, int] = {}
+        self._delete_lock = threading.Lock()
         # json info file reading
         self._folder_modified = -1.0
         self._jsonl_readers: dict[str, JsonlReader] = {}
@@ -227,10 +228,12 @@ class CacheDict(tp.Generic[X]):
             if not reader._fp.exists():
                 self._jsonl_readers.pop(name, None)
                 continue
-            # an empty file or a partial line may indicate a concurrent write
+            # Only clean up if first data line is blanked (see _delete_entries);
+            # valid/partial first lines may indicate a concurrent write.
             try:
                 with reader._fp.open("rb") as f:
-                    if not f.readline().startswith(b" ") or any(x[:1] != b" " for x in f):
+                    line = f.readline()
+                    if not line.startswith(b" "):
                         continue
             except FileNotFoundError:
                 self._jsonl_readers.pop(name, None)
@@ -304,16 +307,14 @@ class CacheDict(tp.Generic[X]):
         finally:
             self._write_ctx = None
             if self.folder is not None:
-                thread = threading.get_ident()
-                self._delete_entries(
-                    {key for key, t in list(self._deleted.items()) if t == thread}
-                )
                 utils.best_effort_utime(self.folder)
                 if self._local.deleted_in_scope:
                     try:
+                        with self._delete_lock:
+                            self._delete_entries()
                         self._read_info_files(force=True)  # sweep emptied jsonl pairs
                     except Exception as e:  # must not mask the body's exception
-                        logger.warning("Failed to sweep %s: %s", self.folder, e)
+                        logger.warning("Failed to delete from %s: %s", self.folder, e)
 
     @contextlib.contextmanager
     def writer(self) -> tp.Iterator["CacheDict[X]"]:  # deprecated
@@ -331,7 +332,9 @@ class CacheDict(tp.Generic[X]):
         if self.folder is not None and self._write_ctx is None:
             raise RuntimeError("Cannot write outside of a write() context")
         if key in self._deleted:
-            self._delete_entries({key})
+            self._deleted[key] = threading.get_ident()
+            with self._delete_lock:
+                self._delete_entries()
         if self._folder_modified <= 0:
             self._read_info_files()
         if key in self._ram_data or key in self._key_info:
@@ -370,22 +373,26 @@ class CacheDict(tp.Generic[X]):
         self._deleted[key] = threading.get_ident()
         self._local.deleted_in_scope = True
 
-    def _delete_entries(self, keys: set[str]) -> None:
-        """Blank the entries of ``keys`` in all the info files, then delete their
-        data. Read from the current files: other processes may have added copies,
-        or replaced the files, since they were last read."""
-        if not keys or self.folder is None or self._dumper is None:
-            return
+    def _delete_entries(self) -> None:
+        """Blank the keys deleted by this thread in all the info files, then delete
+        their data. Read from the current files: other processes may have added
+        copies, or replaced the files, since they were last read."""
+        assert self.folder is not None and self._dumper is not None
+        thread = threading.get_ident()
+        keys = {key for key, t in list(self._deleted.items()) if t == thread}
         contents = []
         try:
             for fp in self.folder.iterdir():
                 if not fp.name.endswith("-info.jsonl"):
                     continue
-                if fp.exists() and not os.access(fp, os.R_OK | os.W_OK):
-                    msg = "No permission to edit %s: deleted keys may remain in it"
-                    logger.warning(msg, fp)
+                try:
+                    f = fp.open("rb+")
+                except FileNotFoundError:
                     continue
-                with contextlib.suppress(FileNotFoundError), fp.open("rb+") as f:
+                except PermissionError:
+                    logger.warning("Cannot edit %s: deleted keys may remain in it", fp)
+                    continue
+                with f:
                     end = 0
                     for line in f:
                         start, end = end, end + len(line)
@@ -395,16 +402,15 @@ class CacheDict(tp.Generic[X]):
                             info = orjson.loads(line)
                         except orjson.JSONDecodeError:
                             continue  # partial write
-                        if info["#key"] not in keys:
-                            continue
-                        # deleted as soon as its first byte is blank
-                        os.pwrite(f.fileno(), b" " * (len(line) - 1), start)
-                        contents.append(info)
+                        if info["#key"] in keys:
+                            # deleted as soon as its first byte is blank
+                            os.pwrite(f.fileno(), b" " * (len(line) - 1), start)
+                            contents.append(info)
+            for content in contents:  # last: copies may share their data
+                self._dumper.delete(content)
         finally:
             for key in keys:
                 self._deleted.pop(key, None)
-        for content in contents:  # last: copies may share their data
-            self._dumper.delete(content)
 
     def __contains__(self, key: str) -> bool:
         # in-memory cache
