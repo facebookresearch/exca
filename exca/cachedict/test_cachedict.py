@@ -199,23 +199,19 @@ def test_info_jsonl_deletion(tmp_path: Path) -> None:
     assert len(cache) == 2
 
 
-def test_info_jsonl_deletion_removes_duplicate_entries(tmp_path: Path) -> None:
+def test_info_jsonl_deletion_with_other_writers(tmp_path: Path) -> None:
     cache: cd.CacheDict[int] = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     with cache.write():
         cache["x"] = 12
     info_path = next(tmp_path.glob("*-info.jsonl"))
-    (tmp_path / "duplicate-info.jsonl").write_bytes(info_path.read_bytes())
-
-    cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
-    assert cache["x"] == 12
-    for path in (cache._key_info["x"].jsonl, tmp_path):
-        os.utime(path, (0, 0))  # read again, as after any change
-    assert len(cache) == 1
+    line = info_path.read_bytes()
+    (tmp_path / "duplicate-info.jsonl").write_bytes(line)
+    info_path.write_bytes(line.replace(b'"x"', b'"y"'))
     with cache.write():
         del cache["x"]
 
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
-    assert "x" not in cache
+    assert list(cache) == ["y"], "x must be deleted everywhere, and only x"
 
 
 def test_info_jsonl_partial_write(tmp_path: Path) -> None:

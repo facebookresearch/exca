@@ -231,9 +231,9 @@ class CacheDict(tp.Generic[X]):
                 futures.append(executor.submit(reader.read))
             for future in futures:
                 for key, info in future.result().items():
-                    previous = self._key_info.get(key, info)
-                    known = (*previous._duplicates, previous)
-                    info._duplicates = tuple(d for d in known if d != info)
+                    previous = self._key_info.get(key)
+                    if previous is not None and previous != info:
+                        info._duplicates = (*previous._duplicates, previous)
                     self._key_info[key] = info
         self._cleanup_orphaned_jsonl_files()
 
@@ -382,11 +382,19 @@ class CacheDict(tp.Generic[X]):
             return
         if self._write_ctx is None:
             raise RuntimeError("Cannot delete outside of a write() context")
+        if key not in self:
+            raise KeyError(key)
+        if not self._local.deleted_in_scope:
+            # other processes may have added copies of the key, or replaced the files
+            current: CacheDict[X] = CacheDict(self.folder)
+            current._read_info_files()
+            self._key_info = current._key_info
+            self._jsonl_readers = current._jsonl_readers
         self._local.deleted_in_scope = True
-        if key not in self._key_info:
-            _ = key in self  # populate _key_info from disk
         self._ram_data.pop(key, None)
-        dinfo = self._key_info.pop(key)
+        dinfo = self._key_info.pop(key, None)
+        if dinfo is None:
+            return  # already deleted by another process
         for info in (dinfo, *dinfo._duplicates):
             info.delete_info(self._write_ctx, ignore_errors=True)
             self._dumper.delete(info.content)
