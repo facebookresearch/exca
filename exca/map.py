@@ -265,8 +265,7 @@ class MapInfra(base.BaseInfra, slurm.SubmititMixin):
                 logger.warning(msg, len(to_remove), self.uid(), self.mode)
                 with cache.write():
                     for uid in to_remove:
-                        if uid in cache:  # else deleted by another process
-                            del cache[uid]
+                        del cache[uid]
             missing = {x: y for x, y in items.items() if x not in state.recomputed}
             if isinstance(cache, CacheDict):
                 # dont record computed items if no cache
