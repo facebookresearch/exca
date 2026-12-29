@@ -183,36 +183,31 @@ def test_info_jsonl_deletion(tmp_path: Path) -> None:
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     _ = cache.keys()  # listing
     assert cache._key_info == info
-    for sub in info.values():
-        fp = sub.jsonl
-        r = sub.byte_range
-        with fp.open("rb") as f:
-            f.seek(r[0])
-            out = f.read(r[1] - r[0])
-            assert out.startswith(b"{") and out.endswith(b"}\n")
-    # remove one
-    chosen = np.random.choice(keys)
     with cache.write():
-        del cache[chosen]
+        del cache["x"]  # first line of the file
     assert len(cache) == 2
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     assert len(cache) == 2
 
 
-def test_info_jsonl_deletion_removes_duplicate_entries(tmp_path: Path) -> None:
+def test_info_jsonl_deletion_with_other_writers(tmp_path: Path) -> None:
     cache: cd.CacheDict[int] = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     with cache.write():
         cache["x"] = 12
     info_path = next(tmp_path.glob("*-info.jsonl"))
-    (tmp_path / "duplicate-info.jsonl").write_bytes(info_path.read_bytes())
-
-    cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
-    assert cache["x"] == 12
+    line = info_path.read_bytes()
+    (tmp_path / "duplicates-info.jsonl").write_bytes(line * 2)
+    info_path.write_bytes(line.replace(b'"x"', b'"y"'))
+    os.utime(tmp_path, (0, 0))  # changed since last read
     with cache.write():
         del cache["x"]
+        with futures.ThreadPoolExecutor(max_workers=1) as ex:
+            assert "x" not in set(ex.submit(cache.keys).result()), "read from its copies"
+        cache["x"] = 13
 
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
-    assert "x" not in cache
+    assert dict(cache.items()) == {"x": 13, "y": 12}
+    assert not (tmp_path / "duplicates-info.jsonl").exists(), "nothing left in it"
 
 
 def test_info_jsonl_partial_write(tmp_path: Path) -> None:
