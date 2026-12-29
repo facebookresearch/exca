@@ -117,7 +117,6 @@ class CacheDict(tp.Generic[X]):
         self._key_info: dict[str, DumpInfo] = {}
         # keys to remove from the files -> thread doing it when leaving write()
         self._deleted: dict[str, int] = {}
-        self._delete_lock = threading.Lock()
         # json info file reading
         self._folder_modified = -1.0
         self._jsonl_readers: dict[str, JsonlReader] = {}
@@ -310,8 +309,7 @@ class CacheDict(tp.Generic[X]):
                 utils.best_effort_utime(self.folder)
                 if self._local.deleted_in_scope:
                     try:
-                        with self._delete_lock:
-                            self._delete_entries()
+                        self._delete_entries()
                         self._read_info_files(force=True)  # sweep emptied jsonl pairs
                     except Exception as e:  # must not mask the body's exception
                         logger.warning("Failed to delete from %s: %s", self.folder, e)
@@ -333,8 +331,7 @@ class CacheDict(tp.Generic[X]):
             raise RuntimeError("Cannot write outside of a write() context")
         if key in self._deleted:
             self._deleted[key] = threading.get_ident()
-            with self._delete_lock:
-                self._delete_entries()
+            self._delete_entries()
         if self._folder_modified <= 0:
             self._read_info_files()
         if key in self._ram_data or key in self._key_info:
