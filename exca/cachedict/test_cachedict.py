@@ -208,6 +208,9 @@ def test_info_jsonl_deletion_removes_duplicate_entries(tmp_path: Path) -> None:
 
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     assert cache["x"] == 12
+    for path in (cache._key_info["x"].jsonl, tmp_path):
+        os.utime(path, (0, 0))  # read again, as after any change
+    assert len(cache) == 1
     with cache.write():
         del cache["x"]
 

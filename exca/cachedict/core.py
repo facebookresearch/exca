@@ -231,9 +231,9 @@ class CacheDict(tp.Generic[X]):
                 futures.append(executor.submit(reader.read))
             for future in futures:
                 for key, info in future.result().items():
-                    previous = self._key_info.get(key)
-                    if previous is not None and previous != info:
-                        info._duplicates = (*previous._duplicates, previous)
+                    previous = self._key_info.get(key, info)
+                    known = (*previous._duplicates, previous)
+                    info._duplicates = tuple(d for d in known if d != info)
                     self._key_info[key] = info
         self._cleanup_orphaned_jsonl_files()
 
