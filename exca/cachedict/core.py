@@ -305,12 +305,11 @@ class CacheDict(tp.Generic[X]):
             self._write_ctx = None
             if self.folder is not None:
                 utils.best_effort_utime(self.folder)
-                if threading.get_ident() in list(self._deleted.values()):
-                    try:
-                        self._delete_entries()
+                try:
+                    if self._delete_entries():
                         self._read_info_files(force=True)  # sweep emptied jsonl pairs
-                    except Exception as e:  # must not mask the body's exception
-                        logger.warning("Failed to delete from %s: %s", self.folder, e)
+                except Exception as e:  # must not mask the body's exception
+                    logger.warning("Failed to delete from %s: %s", self.folder, e)
 
     @contextlib.contextmanager
     def writer(self) -> tp.Iterator["CacheDict[X]"]:  # deprecated
@@ -350,7 +349,7 @@ class CacheDict(tp.Generic[X]):
             self._key_info[key] = dinfo
             self._jsonl_readers.setdefault(
                 jsonl_path.name, JsonlReader(jsonl_path)
-            )._last = result["byte_range"][1]
+            )._last = result["end"]
             utils.best_effort_utime(self.folder)
 
     def __delitem__(self, key: str) -> None:
@@ -366,13 +365,16 @@ class CacheDict(tp.Generic[X]):
         self._key_info.pop(key, None)
         self._deleted[key] = threading.get_ident()
 
-    def _delete_entries(self) -> None:
+    def _delete_entries(self) -> bool:
         """Blank the keys deleted by this thread in all the info files, then delete
-        their data. Read from the current files: other processes may have added
-        copies, or replaced the files, since they were last read."""
+        their data; False if there is no such key. Read from the current files:
+        other processes may have added copies, or replaced the files, since they
+        were last read."""
         assert self.folder is not None and self._dumper is not None
         thread = threading.get_ident()
         keys = {key for key, t in list(self._deleted.items()) if t == thread}
+        if not keys:
+            return False
         contents = []
         try:
             for fp in self.folder.iterdir():
@@ -404,6 +406,7 @@ class CacheDict(tp.Generic[X]):
         finally:
             for key in keys:
                 self._deleted.pop(key, None)
+        return True
 
     def __contains__(self, key: str) -> bool:
         # in-memory cache

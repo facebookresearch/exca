@@ -271,7 +271,7 @@ class DumpContext:
         self, key: str, value: tp.Any, *, cache_type: str | None = None
     ) -> dict[str, tp.Any]:
         """Top-level entry: serialize value, write JSONL line with #key.
-        Returns index info (jsonl filename, byte range, content).
+        Returns index info (jsonl filename, end of the line in it, content).
         Creates a shallow copy so ctx.key is isolated per entry."""
         ctx = copy.copy(self)
         ctx.key = key
@@ -281,12 +281,11 @@ class DumpContext:
             fh.flush()
         f, name = self.shared_file(self.INFO_SUFFIX)
         line = orjson.dumps(info)
-        offset = f.tell()
         f.write(line + b"\n")
         f.flush()
         return {
             "jsonl": name,
-            "byte_range": (offset, offset + len(line) + 1),
+            "end": f.tell(),
             "content": info,
         }
 
