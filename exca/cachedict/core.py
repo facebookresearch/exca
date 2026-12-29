@@ -381,9 +381,11 @@ class CacheDict(tp.Generic[X]):
             for fp in self.folder.iterdir():
                 if not fp.name.endswith("-info.jsonl"):
                     continue
-                writable = os.access(fp, os.W_OK)
-                mode = "rb+" if writable else "rb"
-                with contextlib.suppress(FileNotFoundError), fp.open(mode) as f:
+                if not os.access(fp, os.R_OK | os.W_OK) and fp.exists():
+                    msg = "No permission to edit %s: deleted keys may remain in it"
+                    logger.warning(msg, fp)
+                    continue
+                with contextlib.suppress(FileNotFoundError), fp.open("rb+") as f:
                     end = 0
                     for line in f:
                         start, end = end, end + len(line)
@@ -394,10 +396,6 @@ class CacheDict(tp.Generic[X]):
                         except orjson.JSONDecodeError:
                             continue  # partial write
                         if info["#key"] not in keys:
-                            continue
-                        if not writable:
-                            msg = "Cannot delete %r from %s: no write permission"
-                            logger.warning(msg, info["#key"], fp)
                             continue
                         # deleted as soon as its first byte is blank
                         os.pwrite(f.fileno(), b" " * (len(line) - 1), start)

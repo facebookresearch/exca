@@ -219,6 +219,18 @@ def test_info_jsonl_deletion_with_other_writers(tmp_path: Path) -> None:
     assert dict(cache.items()) == {"x": 13, "y": 12}
 
 
+def test_write_after_index_removal(tmp_path: Path) -> None:
+    writer: cd.CacheDict[np.ndarray] = cd.CacheDict(tmp_path)
+    other: cd.CacheDict[np.ndarray] = cd.CacheDict(tmp_path)
+    with writer.write():
+        writer["x"] = np.array([1])
+        with other.write():
+            del other["x"]  # its index file is now empty: removed
+        writer["y"] = np.array([2])
+    cache: cd.CacheDict[np.ndarray] = cd.CacheDict(tmp_path)
+    assert {k: v.tolist() for k, v in cache.items()} == {"y": [2]}
+
+
 def test_info_jsonl_partial_write(tmp_path: Path) -> None:
     cache: cd.CacheDict[int] = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     with cache.write():

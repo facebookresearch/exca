@@ -275,15 +275,23 @@ class DumpContext:
         Creates a shallow copy so ctx.key is isolated per entry."""
         ctx = copy.copy(self)
         ctx.key = key
-        info = ctx.dump(value, cache_type=cache_type)
-        info["#key"] = key
-        for fh in self._files.values():
-            fh.flush()
-        f, name = self.shared_file(self.INFO_SUFFIX)
-        line = orjson.dumps(info)
-        offset = f.tell()
-        f.write(line + b"\n")
-        f.flush()
+        while True:
+            created = set(self._created_files)
+            info = ctx.dump(value, cache_type=cache_type)
+            info["#key"] = key
+            for fh in self._files.values():
+                fh.flush()
+            f, name = self.shared_file(self.INFO_SUFFIX)
+            line = orjson.dumps(info)
+            offset = f.tell()
+            f.write(line + b"\n")
+            f.flush()
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samestat((self.folder / name).stat(), os.fstat(f.fileno())):
+                    break
+            # removed by another process, which deleted all its entries: write new files
+            self._files.clear()
+            self._created_files.intersection_update(created)
         return {
             "jsonl": name,
             "byte_range": (offset, offset + len(line) + 1),
