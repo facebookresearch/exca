@@ -50,30 +50,112 @@ class DumpInfo:
     content always contains '#type' for dispatch."""
 
     jsonl: Path
-    byte_range: tuple[int, int]
     content: dict[str, tp.Any]
-    # CacheDict.__delitem__ uses this to blank duplicate JSONL entries.
-    _duplicates: tuple["DumpInfo", ...] = dataclasses.field(
-        default=(), repr=False, compare=False
-    )
 
-    def delete_info(self, ctx: DumpContext, *, ignore_errors: bool = False) -> None:
-        """Blank this entry so ``JsonlReader`` treats it as deleted.
 
-        When *ignore_errors* is True, silently ignores missing/locked files."""
-        start, end = self.byte_range
-        if start == end:
+class _Index:
+    """Entries of a cache folder, as last read from its info files.
+
+    Each writer appends to its own info file, so concurrent writes of the same key
+    produce several entries. Whichever file comes last in iterdir() order wins
+    (non-deterministic).
+    """
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self.entries: dict[str, DumpInfo] = {}
+        self.readers: dict[str, JsonlReader] = {}
+        self.modified = -1.0  # mtime of the folder when last read
+        self._used: set[Path] = set()  # one per writer, not per key
+        self._local = threading.local()  # per-thread freeze
+
+    def __contains__(self, key: str) -> bool:
+        if key not in self.entries:
+            self.refresh()
+        return key in self.entries
+
+    def _readings(self) -> int:
+        return max((r.readings for r in self.readers.values()), default=0)
+
+    @contextlib.contextmanager
+    def frozen(self) -> tp.Iterator[None]:
+        """At most one more reading of the files in this thread."""
+        previous = getattr(self._local, "max_readings", float("inf"))
+        self._local.max_readings = min(previous, self._readings())
+        try:
+            yield
+        finally:
+            self._local.max_readings = previous
+
+    def refresh(self) -> None:
+        """Read the info files again if the folder changed."""
+        if self._readings() > getattr(self._local, "max_readings", float("inf")):
             return
         try:
-            f = ctx.index_file(self.jsonl)
-            f.seek(start)
-            f.write(b" ")  # atomic mark — survives partial bulk write
-            f.flush()
-            if end - start > 2:
-                f.write(b" " * (end - start - 2))  # blank out
-        except (FileNotFoundError, OSError):
-            if not ignore_errors:
-                raise
+            modified = self.folder.lstat().st_mtime
+        except FileNotFoundError:
+            return
+        if modified == self.modified:
+            return
+        self.modified = modified
+        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as executor:
+            futures = []
+            for fp in self.folder.iterdir():  # submit as files are discovered
+                if fp.name.endswith(DumpContext.INFO_SUFFIX):
+                    reader = self.readers.setdefault(fp.name, JsonlReader(fp))
+                    futures.append(executor.submit(reader.read))
+            for future in futures:
+                self.entries.update(future.result())
+
+    def remove(self, keys: set[str], opened: str | None) -> list[tp.Any]:
+        """Blank all the entries of ``keys``, and return their contents. Files left
+        without entries are removed with their data, except those with prefix ``opened``.
+
+        Entries are looked up in the files: other processes may have added some, or
+        replaced the files, since they were last read."""
+        contents = []
+        for fp in list(self.folder.iterdir()):
+            if not fp.name.endswith(DumpContext.INFO_SUFFIX):
+                continue
+            try:
+                f = fp.open("rb+")
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                logger.warning("Cannot edit %s: deleted keys may remain in it", fp)
+                continue
+            with f:
+                end, empty = 0, True
+                for line in f:
+                    start, end = end, end + len(line)
+                    if line[:1] == b" ":
+                        continue  # already blank
+                    try:
+                        info = orjson.loads(line)
+                    except orjson.JSONDecodeError:  # being written
+                        info = {}
+                    if info.get("#key") in keys:
+                        # ignored by readers as soon as its first byte is blank
+                        os.pwrite(f.fileno(), b" " * (len(line) - 1), start)
+                        contents.append(info)
+                    else:
+                        empty = False
+            prefix = fp.name.removesuffix(DumpContext.INFO_SUFFIX)
+            if end and empty and prefix != opened:
+                data = (self.folder / DumpContext.DATA_DIR).glob(f"{prefix}.*")
+                for path in [*self.folder.glob(f"{prefix}.*"), *data, fp]:
+                    with utils.fast_unlink(path, missing_ok=True):
+                        pass
+                self.readers.pop(fp.name, None)
+        return contents
+
+    def record_use(self, jsonl: Path) -> None:
+        if jsonl in self._used:
+            return
+        if not self._used:  # record is per folder, stamps per index
+            _record_use(self.folder)
+        self._used.add(jsonl)  # index + payloads: one batch
+        utils.best_effort_utime(jsonl, keep_mtime=True)
 
 
 class CacheDict(tp.Generic[X]):
@@ -134,18 +216,13 @@ class CacheDict(tp.Generic[X]):
         self._keep_in_ram = keep_in_ram
         if self.folder is None and not keep_in_ram:
             raise ValueError("At least folder or keep_in_ram should be activated")
-        # file cache access and RAM cache
         self._ram_data: dict[str, X] = {}
-        self._key_info: dict[str, DumpInfo] = {}
-        # json info file reading
-        self._folder_modified = -1.0
-        self._jsonl_readers: dict[str, JsonlReader] = {}
-        # DumpContext for this folder (load/delete; writes use per-thread _write_ctx)
-        self._dumper: DumpContext | None = None
-        self._recorded_jsonls: set[Path] = set()  # one per writer, not per key
+        self._index: _Index | None = None
+        self._dumper: DumpContext | None = None  # load/delete (writes: _write_ctx)
         if self.folder is not None:
+            self._index = _Index(self.folder)
             self._dumper = DumpContext(self.folder)
-        self._local = threading.local()  # per-thread write context and freeze
+        self._local = threading.local()  # per-thread write context
 
     def __repr__(self) -> str:
         name = self.__class__.__name__
@@ -162,11 +239,10 @@ class CacheDict(tp.Generic[X]):
 
     def clear(self) -> None:
         self._ram_data.clear()
-        self._key_info.clear()
-        self._jsonl_readers.clear()
-        self._folder_modified = -1.0
-        self._recorded_jsonls.clear()
-        if self.folder is None or not self.folder.exists():
+        if self.folder is None:
+            return
+        self._index = _Index(self.folder)
+        if not self.folder.exists():
             return
         # let's remove content but not the folder to keep same permissions
         for sub in self.folder.iterdir():
@@ -176,8 +252,6 @@ class CacheDict(tp.Generic[X]):
                 sub.unlink()
 
     def __bool__(self) -> bool:
-        if self._ram_data or self._key_info:
-            return True
         return len(self) > 0  # triggers key check
 
     def __len__(self) -> int:
@@ -186,89 +260,11 @@ class CacheDict(tp.Generic[X]):
     def keys(self) -> tp.Iterator[str]:
         """Returns the keys in the dictionary
         (triggers a cache folder reading if folder is not None)"""
-        self._read_info_files()
-        keys = set(self._ram_data) | set(self._key_info)
-        return iter(keys)
-
-    def _read_info_files(self, max_workers: int = 4, force: bool = False) -> None:
-        """Load current info files.
-
-        Each writer appends to its own JSONL file, so concurrent writes
-        of the same key produce duplicate entries across files.  For
-        duplicates, whichever file comes last in iterdir() order wins
-        (non-deterministic); duplicates are kept so explicit deletion
-        clears every known copy.
-
-        Parameters
-        ----------
-        max_workers:
-            Maximum number of threads reading the info files.
-        force:
-            Read even if the folder is frozen or looks unmodified.
-        """
-        if self.folder is None or not self.folder.exists():
-            return
-        readings = max((r.readings for r in self._jsonl_readers.values()), default=0)
-        allowance = getattr(self._local, "reading_allowance", float("inf"))
-        if not force and allowance <= readings:
-            return  # bypass reloading info files
-        modified = self.folder.lstat().st_mtime
-        nothing_new = self._folder_modified == modified
-        self._folder_modified = modified
-        if nothing_new and not force:
-            logger.debug("Nothing new to read from info files")
-            return  # nothing new!
-        cpus = os.cpu_count()
-        if cpus is not None and cpus < max_workers:
-            max_workers = max(1, cpus)
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # parallel read: submit jobs as we discover files
-            futures = []
-            for fp in self.folder.iterdir():
-                if not fp.name.endswith("-info.jsonl"):
-                    continue
-                reader = self._jsonl_readers.setdefault(fp.name, JsonlReader(fp))
-                futures.append(executor.submit(reader.read))
-            for future in futures:
-                for key, info in future.result().items():
-                    previous = self._key_info.get(key)
-                    if previous is not None and previous != info:
-                        info._duplicates = (*previous._duplicates, previous)
-                    self._key_info[key] = info
-        self._cleanup_orphaned_jsonl_files()
-
-    def _cleanup_orphaned_jsonl_files(self) -> None:
-        """Remove jsonl files and their associated data files when they have no valid items."""
-        if self.folder is None:
-            return
-        referenced = {info.jsonl.name for info in self._key_info.values()}
-        # use pop to be robust to concurrent del
-        for name, reader in list(self._jsonl_readers.items()):
-            if name in referenced:
-                continue
-            if not reader._fp.exists():
-                self._jsonl_readers.pop(name, None)
-                continue
-            # Only clean up if first data line is blanked (see delete_info);
-            # valid/partial first lines may indicate a concurrent write.
-            try:
-                with reader._fp.open("rb") as f:
-                    line = f.readline()
-                    if not line.startswith(b" "):
-                        continue
-            except FileNotFoundError:
-                self._jsonl_readers.pop(name, None)
-                continue
-            logger.debug("Cleaning up orphaned files for %s", name)
-            prefix = name.removesuffix("-info.jsonl")
-            paths = [*self.folder.glob(f"{prefix}.*"), reader._fp]
-            data_dir = self.folder / DumpContext.DATA_DIR
-            if data_dir.is_dir():
-                paths.extend(data_dir.glob(f"{prefix}.*"))
-            for path in paths:
-                with utils.fast_unlink(path, missing_ok=True):
-                    pass
-            self._jsonl_readers.pop(name, None)
+        keys = set(self._ram_data)
+        if self._index is not None:
+            self._index.refresh()
+            keys.update(self._index.entries)
+        return iter(keys - self._deleted)
 
     def values(self) -> tp.Iterable[X]:
         for key in self:
@@ -282,21 +278,14 @@ class CacheDict(tp.Generic[X]):
             yield key, self[key]
 
     def __getitem__(self, key: str) -> X:
-        if self._keep_in_ram:
-            if key in self._ram_data or self.folder is None:
-                return self._ram_data[key]
-        # necessarily in file cache folder from now on
-        if self._dumper is None:
-            raise RuntimeError("This should not happen")
-        if key not in self._key_info:
-            self._read_info_files()
-        dinfo = self._key_info[key]
-        if dinfo.jsonl not in self._recorded_jsonls:  # index + payloads: one batch
-            if not self._recorded_jsonls:  # record is per folder, stamps per index
-                _record_use(dinfo.jsonl.parent)
-            self._recorded_jsonls.add(dinfo.jsonl)
-            utils.best_effort_utime(dinfo.jsonl, keep_mtime=True)
-        loaded = self._dumper.load(dinfo.content)
+        if key not in self:
+            raise KeyError(key)
+        if key in self._ram_data:
+            return self._ram_data[key]
+        assert self._index is not None and self._dumper is not None
+        info = self._index.entries[key]
+        self._index.record_use(info.jsonl)
+        loaded = self._dumper.load(info.content)
         if self._keep_in_ram:
             self._ram_data[key] = loaded
         return loaded  # type: ignore
@@ -311,29 +300,31 @@ class CacheDict(tp.Generic[X]):
     def _write_ctx(self, value: DumpContext | None) -> None:
         self._local.write_ctx = value
 
+    @property
+    def _deleted(self) -> set[str]:
+        """Keys being deleted by the current write() block"""
+        return set() if self._write_ctx is None else self._write_ctx.deleted
+
     @contextlib.contextmanager
     def write(self) -> tp.Iterator["CacheDict[X]"]:
-        """Context manager for writing to (and deleting from) the cache."""
+        """Context manager for writing to (and deleting from) the cache.
+        Deletions are applied when leaving it."""
         if self._write_ctx is not None:
             raise RuntimeError("Cannot re-open an already open writer")
-        if self.folder is not None:
-            self._write_ctx = DumpContext(self.folder)
-        self._local.deleted_in_scope = False
+        if self.folder is None:
+            yield self
+            return
+        self._write_ctx = DumpContext(self.folder)
         try:
-            if self._write_ctx is not None:
-                with self._write_ctx:
-                    yield self
-            else:
+            with self._write_ctx:
                 yield self
         finally:
+            try:
+                self._remove_deleted()
+            except Exception as e:  # must not mask the body's exception
+                logger.warning("Failed to delete from %s: %s", self.folder, e)
             self._write_ctx = None
-            if self.folder is not None:
-                utils.best_effort_utime(self.folder)
-                if self._local.deleted_in_scope:
-                    try:
-                        self._read_info_files(force=True)  # sweep emptied jsonl pairs
-                    except Exception as e:  # must not mask the body's exception
-                        logger.warning("Failed to sweep %s: %s", self.folder, e)
+            utils.best_effort_utime(self.folder)
 
     @contextlib.contextmanager
     def writer(self) -> tp.Iterator["CacheDict[X]"]:  # deprecated
@@ -348,58 +339,57 @@ class CacheDict(tp.Generic[X]):
     def __setitem__(self, key: str, value: X) -> None:
         if not isinstance(key, str):
             raise TypeError(f"Non-string keys are not allowed (got {key!r})")
-        if self.folder is not None and self._write_ctx is None:
-            raise RuntimeError("Cannot write outside of a write() context")
-        if self._folder_modified <= 0:
-            self._read_info_files()
-        if key in self._ram_data or key in self._key_info:
-            raise ValueError(f"Overwriting a key is currently not implemented ({key=})")
-        if self._keep_in_ram and self.folder is None:
+        if self._index is None:
+            if key in self._ram_data:
+                raise ValueError(
+                    f"Overwriting a key is currently not implemented ({key=})"
+                )
             self._ram_data[key] = value
-        if self.folder is not None:
-            assert self._write_ctx is not None
-            ct = self.cache_type
-            result = self._write_ctx.dump_entry(key, value, cache_type=ct)
-            content = result["content"]
-            content.pop("#key", None)
-            jsonl_path = self.folder / result["jsonl"]
-            dinfo = DumpInfo(
-                jsonl=jsonl_path,
-                byte_range=result["byte_range"],
-                content=content,
-            )
-            self._key_info[key] = dinfo
-            self._jsonl_readers.setdefault(
-                jsonl_path.name, JsonlReader(jsonl_path)
-            )._last = result["byte_range"][1]
-            utils.best_effort_utime(self.folder)
+            return
+        ctx = self._write_ctx
+        if ctx is None:
+            raise RuntimeError("Cannot write outside of a write() context")
+        if key in ctx.deleted:
+            self._remove_deleted()
+        if self._index.modified <= 0:
+            self._index.refresh()
+        if key in self._ram_data or key in self._index.entries:
+            raise ValueError(f"Overwriting a key is currently not implemented ({key=})")
+        info = ctx.dump_entry(key, value, cache_type=self.cache_type)
+        info["content"].pop("#key")
+        self._index.entries[key] = DumpInfo(ctx.folder / info["jsonl"], info["content"])
+        utils.best_effort_utime(ctx.folder)
 
     def __delitem__(self, key: str) -> None:
-        # On-disk artifacts are tolerated missing (a prior external
-        # rmtree shouldn't trip a live RAM entry).
-        if self._dumper is None:
+        if self._index is None:
             del self._ram_data[key]
             return
         if self._write_ctx is None:
             raise RuntimeError("Cannot delete outside of a write() context")
-        self._local.deleted_in_scope = True
-        if key not in self._key_info:
-            _ = key in self  # populate _key_info from disk
-        self._ram_data.pop(key, None)
-        dinfo = self._key_info.pop(key)
-        for info in (dinfo, *dinfo._duplicates):
-            info.delete_info(self._write_ctx, ignore_errors=True)
-            self._dumper.delete(info.content)
+        if key not in self:
+            raise KeyError(key)
+        self._write_ctx.deleted.add(key)
+
+    def _remove_deleted(self) -> None:
+        ctx = self._write_ctx
+        if ctx is None or not ctx.deleted:
+            return
+        assert self._index is not None and self._dumper is not None
+        try:
+            for content in self._index.remove(ctx.deleted, opened=ctx.opened):
+                self._dumper.delete(content)  # last: several entries may share data
+        finally:
+            for key in ctx.deleted:
+                self._ram_data.pop(key, None)
+                self._index.entries.pop(key, None)
+            ctx.deleted.clear()
 
     def __contains__(self, key: str) -> bool:
-        # in-memory cache
+        if key in self._deleted:
+            return False
         if key in self._ram_data:
             return True
-        if key in self._key_info:
-            return True
-        # not available, so checking files again
-        self._read_info_files()
-        return key in self._key_info
+        return self._index is not None and key in self._index
 
     @contextlib.contextmanager
     def frozen_cache_folder(self) -> tp.Iterator[None]:
@@ -408,70 +398,43 @@ class CacheDict(tp.Generic[X]):
         This is useful to speed up __contains__ statement with many missing
         items, which could trigger thousands of file rereads
         """
-        readings = max((r.readings for r in self._jsonl_readers.values()), default=0)
-        self._local.reading_allowance = readings + 1
-        try:
+        with contextlib.nullcontext() if self._index is None else self._index.frozen():
             yield
-        finally:
-            self._local.reading_allowance = float("inf")
 
 
 class JsonlReader:
     def __init__(self, filepath: str | Path) -> None:
         self._fp = Path(filepath)
-        self._last = 0
         self.readings = 0
-        # (inode, mtime) at last read — drift triggers a full re-read.
         # mtime catches inode-reuse rewrites (FS recycles inodes after
-        # unlink+recreate, common on tmpfs/ext4). Appends also re-read
-        # in full; JSONLs are small key indexes, cost is negligible.
-        self._stamp: tuple[int, float] | None = None
+        # unlink+recreate, common on tmpfs/ext4), size those within its resolution
+        self._stamp: tuple[int, float, int] | None = None
 
     def read(self) -> dict[str, DumpInfo]:
-        out: dict[str, DumpInfo] = {}
+        """All the entries of the file if it changed since the last read, else none."""
         self.readings += 1
-        last = 0
-        fail = b""
-        try:
-            st = self._fp.stat()
-        except FileNotFoundError:
-            return out
-        stamp = (st.st_ino, st.st_mtime)
-        # Size shrink is a backstop for truncate when mtime resolution is coarse.
-        if self._stamp != stamp or st.st_size < self._last:
-            self._last = 0
-        self._stamp = stamp
+        out: dict[str, DumpInfo] = {}
         try:
             f = self._fp.open("rb")
         except FileNotFoundError:
             return out
+        fail = b""
         with f:
-            if self._last > last:
-                msg = "Forwarding to byte %s in info file %s"
-                logger.debug(msg, self._last, self._fp.name)
-                f.seek(self._last)
-                last = self._last
+            st = os.fstat(f.fileno())
+            stamp = (st.st_ino, st.st_mtime, st.st_size)
+            if stamp == self._stamp:
+                return out
+            self._stamp = stamp
             for line in f:
                 if fail:
                     msg = f"Failed to read non-last line in {self._fp}:\n{fail!r}"
                     raise RuntimeError(msg)
-                count = len(line)
-                brange = (last, last + count)
-                if line[:1] == b" " or not line.strip():  # deleted — DumpInfo.delete_info
-                    last += count
+                if line[:1] == b" " or not line.strip():  # deleted
                     continue
                 try:
                     info = orjson.loads(line)
-                except (orjson.JSONDecodeError, ValueError):
+                except orjson.JSONDecodeError:
                     fail = line
                     continue
-                last += count
-                key = info.pop("#key")
-                dinfo = DumpInfo(
-                    jsonl=self._fp,
-                    byte_range=brange,
-                    content=info,
-                )
-                out[key] = dinfo
-        self._last = last
+                out[info.pop("#key")] = DumpInfo(jsonl=self._fp, content=info)
         return out

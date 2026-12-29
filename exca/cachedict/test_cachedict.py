@@ -14,7 +14,6 @@ import time
 import typing as tp
 from concurrent import futures
 from pathlib import Path
-from unittest.mock import patch
 
 import nibabel as nib
 import numpy as np
@@ -131,7 +130,8 @@ def test_memmap_file_descriptor_lifecycle(tmp_path: Path) -> None:
     )
     with cache.write():
         cache["array"] = np.arange(8)
-    data_path = tmp_path / cache._key_info["array"].content["filename"]
+    assert cache._index is not None
+    data_path = tmp_path / cache._index.entries["array"].content["filename"]
     assert cache["array"].shape == (8,)
     assert data_path in {Path(item.path) for item in process.open_files()}
     del cache
@@ -179,40 +179,35 @@ def test_info_jsonl_deletion(tmp_path: Path) -> None:
         with cache.write():
             cache[k] = 12 if k == "x" else 3
     _ = cache.keys()  # listing
-    info = cache._key_info
+    assert cache._index is not None
+    info = cache._index.entries
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     _ = cache.keys()  # listing
-    assert cache._key_info == info
-    for sub in info.values():
-        fp = sub.jsonl
-        r = sub.byte_range
-        with fp.open("rb") as f:
-            f.seek(r[0])
-            out = f.read(r[1] - r[0])
-            assert out.startswith(b"{") and out.endswith(b"}\n")
-    # remove one
-    chosen = np.random.choice(keys)
+    assert cache._index is not None and cache._index.entries == info
     with cache.write():
-        del cache[chosen]
+        del cache["x"]  # first line of the file
     assert len(cache) == 2
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     assert len(cache) == 2
 
 
-def test_info_jsonl_deletion_removes_duplicate_entries(tmp_path: Path) -> None:
+def test_info_jsonl_deletion_with_other_writers(tmp_path: Path) -> None:
     cache: cd.CacheDict[int] = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     with cache.write():
         cache["x"] = 12
     info_path = next(tmp_path.glob("*-info.jsonl"))
-    (tmp_path / "duplicate-info.jsonl").write_bytes(info_path.read_bytes())
-
-    cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
-    assert cache["x"] == 12
+    line = info_path.read_bytes()
+    (tmp_path / "duplicates-info.jsonl").write_bytes(line * 2)
+    info_path.write_bytes(line.replace(b'"x"', b'"y"'))
+    os.utime(tmp_path, (0, 0))  # changed since last read
     with cache.write():
         del cache["x"]
+        assert set(cache) == {"y"}, "x is still in the files"
+        cache["x"] = 13
+    assert not (tmp_path / "duplicates-info.jsonl").exists(), "nothing left in it"
 
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
-    assert "x" not in cache
+    assert dict(cache.items()) == {"x": 13, "y": 12}
 
 
 def test_info_jsonl_partial_write(tmp_path: Path) -> None:
@@ -373,13 +368,3 @@ def test_jsonl_edge_cases(tmp_path: Path, content: str, should_delete: bool) -> 
             assert not fp.exists(), f"{fp.name} should be deleted for: {content!r}"
         else:
             assert fp.exists(), f"{fp.name} should NOT be deleted for: {content!r}"
-
-
-def test_orphaned_cleanup_file_deleted_concurrently(tmp_path: Path) -> None:
-    cache: cd.CacheDict[int] = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
-    reader = cd.JsonlReader(tmp_path / "ghost-info.jsonl")
-    cache._jsonl_readers[reader._fp.name] = reader
-    with patch.object(Path, "exists", return_value=True):  # deletion race
-        keys = list(cache.keys())
-    assert keys == []
-    assert reader._fp.name not in cache._jsonl_readers

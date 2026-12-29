@@ -108,21 +108,23 @@ def test_map_infra(tmp_path: Path) -> None:
 
 def test_map_infra_cache_dict_calls(tmp_path: Path) -> None:
     whatever = Whatever(infra={"folder": tmp_path, "cluster": "local"})  # type: ignore
-    cd = whatever.infra.cache_dict
+    index = whatever.infra.cache_dict._index
+    assert index is not None
     _ = list(whatever.process([1, 2, 3, 4]))
-    assert max(r.readings for r in cd._jsonl_readers.values()) == 1
+    assert max(r.readings for r in index.readers.values()) == 1
     whatever = Whatever(infra={"folder": tmp_path, "cluster": "local"})  # type: ignore
-    cd = whatever.infra.cache_dict
+    index = whatever.infra.cache_dict._index
+    assert index is not None
     _ = list(whatever.process([1]))
-    assert max(r.readings for r in cd._jsonl_readers.values()) == 1
+    assert max(r.readings for r in index.readers.values()) == 1
     _ = list(whatever.process([2, 3, 4]))
-    assert max(r.readings for r in cd._jsonl_readers.values()) == 1
+    assert max(r.readings for r in index.readers.values()) == 1
     for _ in range(2):
         _ = list(whatever.process([5]))
         # +2 reads: _find_missing + inflight cache re-check
-        assert max(r.readings for r in cd._jsonl_readers.values()) == 3
+        assert max(r.readings for r in index.readers.values()) == 3
     _ = list(whatever.process([6]))
-    assert max(r.readings for r in cd._jsonl_readers.values()) == 5
+    assert max(r.readings for r in index.readers.values()) == 5
 
 
 def test_missing_yield() -> None:
