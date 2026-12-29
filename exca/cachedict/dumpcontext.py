@@ -118,11 +118,11 @@ class DumpContext:
         self.level: int = -1
         self.options = DumpOptions()
         # write state
+        self.deleted: set[str] = set()  # keys to remove once done
         self._thread_id = threading.get_native_id()
         self._prefix = f"{socket.gethostname()}-{self._thread_id}"
         self._stack: contextlib.ExitStack | None = None
         self._files: dict[str, tp.IO[bytes]] = {}
-        self._index_files: dict[Path, tp.IO[bytes]] = {}  # opened "rb+" to blank
         self._created_files: set[Path] = set()
         self._dump_count: int = 0
         # read-side cache (per-thread, fork-safe via _get_store)
@@ -202,8 +202,12 @@ class DumpContext:
             self._stack.__exit__(*exc)
         finally:
             self._files.clear()
-            self._index_files.clear()
             self._created_files.clear()
+
+    @property
+    def opened(self) -> str | None:
+        """Prefix of the shared files being written, if any"""
+        return self._prefix if self._files else None
 
     def shared_file(self, suffix: str) -> tuple[tp.IO[bytes], str]:
         """Open a shared file for appending. Returns (handle, relative_name).
@@ -230,15 +234,6 @@ class DumpContext:
             self._files[name] = f
             self._created_files.add(path)
         return self._files[name], name
-
-    def index_file(self, path: Path) -> tp.IO[bytes]:
-        """Open an info file (any writer's) for blanking deleted entries.
-        Reused across calls with the same path."""
-        if self._stack is None:
-            raise RuntimeError("DumpContext must be used as a context manager for writes")
-        if path not in self._index_files:
-            self._index_files[path] = self._stack.enter_context(path.open("rb+"))
-        return self._index_files[path]
 
     def key_path(self, suffix: str = "") -> str:
         """Create a unique path from ctx.key for one-file-per-entry handlers.
@@ -282,7 +277,7 @@ class DumpContext:
         self, key: str, value: tp.Any, *, cache_type: str | None = None
     ) -> dict[str, tp.Any]:
         """Top-level entry: serialize value, write JSONL line with #key.
-        Returns index info (jsonl filename, byte range, content).
+        Returns index info (jsonl filename, content).
         Creates a shallow copy so ctx.key is isolated per entry."""
         ctx = copy.copy(self)
         ctx.key = key
@@ -291,15 +286,9 @@ class DumpContext:
         for fh in self._files.values():
             fh.flush()
         f, name = self.shared_file(self.INFO_SUFFIX)
-        line = orjson.dumps(info)
-        offset = f.tell()
-        f.write(line + b"\n")
+        f.write(orjson.dumps(info) + b"\n")
         f.flush()
-        return {
-            "jsonl": name,
-            "byte_range": (offset, offset + len(line) + 1),
-            "content": info,
-        }
+        return {"jsonl": name, "content": info}
 
     @staticmethod
     def _lookup(name: str) -> tp.Any:

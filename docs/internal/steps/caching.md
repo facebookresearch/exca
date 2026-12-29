@@ -69,7 +69,7 @@ go through it leave stale RAM. Cross-process workers get a fresh
 view via `CacheDict.__reduce__`.
 `WriteTask.run_and_cache()` writes via its `_StepCache`'s CacheDict; cross-process
 workers get a reduced copy and the driver picks up new entries via
-folder-mtime invalidation in `_read_info_files`.
+folder-mtime invalidation in `_Index.refresh`.
 
 ## Concurrency
 
