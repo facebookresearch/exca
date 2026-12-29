@@ -183,10 +183,8 @@ def test_info_jsonl_deletion(tmp_path: Path) -> None:
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     _ = cache.keys()  # listing
     assert cache._key_info == info
-    # remove one
-    chosen = np.random.choice(keys)
     with cache.write():
-        del cache[chosen]
+        del cache["x"]  # first line of the file
     assert len(cache) == 2
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     assert len(cache) == 2
