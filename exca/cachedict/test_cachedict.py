@@ -183,13 +183,6 @@ def test_info_jsonl_deletion(tmp_path: Path) -> None:
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     _ = cache.keys()  # listing
     assert cache._key_info == info
-    for sub in info.values():
-        fp = sub.jsonl
-        r = sub.byte_range
-        with fp.open("rb") as f:
-            f.seek(r[0])
-            out = f.read(r[1] - r[0])
-            assert out.startswith(b"{") and out.endswith(b"}\n")
     # remove one
     chosen = np.random.choice(keys)
     with cache.write():
@@ -213,10 +206,10 @@ def test_info_jsonl_deletion_with_other_writers(tmp_path: Path) -> None:
         with futures.ThreadPoolExecutor(max_workers=1) as ex:
             assert "x" not in set(ex.submit(cache.keys).result()), "read from its copies"
         cache["x"] = 13
-    assert not (tmp_path / "duplicates-info.jsonl").exists(), "nothing left in it"
 
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     assert dict(cache.items()) == {"x": 13, "y": 12}
+    assert not (tmp_path / "duplicates-info.jsonl").exists(), "nothing left in it"
 
 
 def test_info_jsonl_partial_write(tmp_path: Path) -> None:

@@ -50,7 +50,6 @@ class DumpInfo:
     content always contains '#type' for dispatch."""
 
     jsonl: Path
-    byte_range: tuple[int, int]
     content: dict[str, tp.Any]
 
 
@@ -296,7 +295,6 @@ class CacheDict(tp.Generic[X]):
             raise RuntimeError("Cannot re-open an already open writer")
         if self.folder is not None:
             self._write_ctx = DumpContext(self.folder)
-        self._local.deleted_in_scope = False
         try:
             if self._write_ctx is not None:
                 with self._write_ctx:
@@ -307,7 +305,7 @@ class CacheDict(tp.Generic[X]):
             self._write_ctx = None
             if self.folder is not None:
                 utils.best_effort_utime(self.folder)
-                if self._local.deleted_in_scope:
+                if threading.get_ident() in list(self._deleted.values()):
                     try:
                         self._delete_entries()
                         self._read_info_files(force=True)  # sweep emptied jsonl pairs
@@ -347,7 +345,6 @@ class CacheDict(tp.Generic[X]):
             jsonl_path = self.folder / result["jsonl"]
             dinfo = DumpInfo(
                 jsonl=jsonl_path,
-                byte_range=result["byte_range"],
                 content=content,
             )
             self._key_info[key] = dinfo
@@ -368,7 +365,6 @@ class CacheDict(tp.Generic[X]):
         self._ram_data.pop(key, None)
         self._key_info.pop(key, None)
         self._deleted[key] = threading.get_ident()
-        self._local.deleted_in_scope = True
 
     def _delete_entries(self) -> None:
         """Blank the keys deleted by this thread in all the info files, then delete
@@ -474,7 +470,6 @@ class JsonlReader:
                     msg = f"Failed to read non-last line in {self._fp}:\n{fail!r}"
                     raise RuntimeError(msg)
                 count = len(line)
-                brange = (last, last + count)
                 if line[:1] == b" " or not line.strip():  # deleted (see _delete_entries)
                     last += count
                     continue
@@ -487,7 +482,6 @@ class JsonlReader:
                 key = info.pop("#key")
                 dinfo = DumpInfo(
                     jsonl=self._fp,
-                    byte_range=brange,
                     content=info,
                 )
                 out[key] = dinfo
