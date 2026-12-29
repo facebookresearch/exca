@@ -381,23 +381,18 @@ def test_mode(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("cluster", (None, "local"))
-def test_mode_with_array(tmp_path: Path, cluster: str | None) -> None:
-    cfg = RandMode(
-        param=3,
-        infra={"folder": tmp_path, "mode": "force", "cluster": cluster},  # type: ignore
-    )
+@pytest.mark.parametrize("in_array", (True, False))
+def test_mode_with_array(tmp_path: Path, cluster: str | None, in_array: bool) -> None:
+    cfg = RandMode(infra={"folder": tmp_path, "mode": "force", "cluster": cluster})  # type: ignore
     cfgs = [
         cfg.infra.clone_obj({"param": k + 1, "infra.cluster": None}) for k in range(3)
     ]
     out = [c.process() for c in cfgs]
     # batch it
-    assert cfg.infra.mode == "force"
-    params = {"infra.cluster": cluster, "infra.mode": "force"}
-    with cfg.infra.job_array() as tasks:
-        tasks.extend([c.infra.clone_obj(params) for c in cfgs[:2]])
-        tasks.append(cfg)  # same task as cfgs[2]
-        # t.infra.mode is actually unnecessary cos using cfg.infra.mode
-        assert all(t.infra.mode == "force" for t in tasks)
+    tasks = [c.infra.clone_obj({"infra.cluster": cluster}) for c in cfgs]
+    submitter = tasks[0] if in_array else cfg
+    with submitter.infra.job_array() as array:
+        array.extend(tasks)
     out2 = [c.process() for c in tasks]
     for a1, a2 in zip(out, out2):
         assert a1.shape == a2.shape
@@ -406,7 +401,7 @@ def test_mode_with_array(tmp_path: Path, cluster: str | None) -> None:
     assert all(t.infra._effective_mode == "cached" for t in tasks), (
         "mode should revert to cached"
     )
-    assert cfg.infra._effective_mode == "cached", (
+    assert submitter.infra._effective_mode == "cached", (
         "mode of submission task should revert to cached"
     )
 
