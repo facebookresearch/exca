@@ -381,7 +381,7 @@ class CacheDict(tp.Generic[X]):
             for fp in self.folder.iterdir():
                 if not fp.name.endswith("-info.jsonl"):
                     continue
-                if not os.access(fp, os.R_OK | os.W_OK) and fp.exists():
+                if fp.exists() and not os.access(fp, os.R_OK | os.W_OK):
                     msg = "No permission to edit %s: deleted keys may remain in it"
                     logger.warning(msg, fp)
                     continue
