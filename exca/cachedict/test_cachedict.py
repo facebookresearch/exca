@@ -210,7 +210,8 @@ def test_info_jsonl_deletion_with_other_writers(tmp_path: Path) -> None:
     os.utime(tmp_path, (0, 0))  # changed since last read
     with cache.write():
         del cache["x"]
-        assert "x" not in cache, "copies still in the files must be ignored"
+        with futures.ThreadPoolExecutor(max_workers=1) as ex:
+            assert "x" not in set(ex.submit(cache.keys).result()), "read from its copies"
         cache["x"] = 13
     assert not (tmp_path / "duplicates-info.jsonl").exists(), "nothing left in it"
 

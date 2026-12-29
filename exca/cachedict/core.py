@@ -115,6 +115,8 @@ class CacheDict(tp.Generic[X]):
         # file cache access and RAM cache
         self._ram_data: dict[str, X] = {}
         self._key_info: dict[str, DumpInfo] = {}
+        # keys to remove from the files -> thread doing it when leaving write()
+        self._deleted: dict[str, int] = {}
         # json info file reading
         self._folder_modified = -1.0
         self._jsonl_readers: dict[str, JsonlReader] = {}
@@ -141,6 +143,7 @@ class CacheDict(tp.Generic[X]):
     def clear(self) -> None:
         self._ram_data.clear()
         self._key_info.clear()
+        self._deleted.clear()
         self._jsonl_readers.clear()
         self._folder_modified = -1.0
         self._recorded_jsonls.clear()
@@ -207,9 +210,9 @@ class CacheDict(tp.Generic[X]):
                 reader = self._jsonl_readers.setdefault(fp.name, JsonlReader(fp))
                 futures.append(executor.submit(reader.read))
             for future in futures:
-                self._key_info.update(future.result())
-        for key in getattr(self._local, "deleted", ()):  # not yet removed from the files
-            self._key_info.pop(key, None)
+                for key, info in future.result().items():
+                    if key not in self._deleted:
+                        self._key_info[key] = info
         self._cleanup_orphaned_jsonl_files()
 
     def _cleanup_orphaned_jsonl_files(self) -> None:
@@ -291,7 +294,6 @@ class CacheDict(tp.Generic[X]):
             raise RuntimeError("Cannot re-open an already open writer")
         if self.folder is not None:
             self._write_ctx = DumpContext(self.folder)
-        self._local.deleted = set()
         self._local.deleted_in_scope = False
         try:
             if self._write_ctx is not None:
@@ -302,7 +304,10 @@ class CacheDict(tp.Generic[X]):
         finally:
             self._write_ctx = None
             if self.folder is not None:
-                self._delete_entries()
+                thread = threading.get_ident()
+                self._delete_entries(
+                    {key for key, t in list(self._deleted.items()) if t == thread}
+                )
                 utils.best_effort_utime(self.folder)
                 if self._local.deleted_in_scope:
                     try:
@@ -325,8 +330,8 @@ class CacheDict(tp.Generic[X]):
             raise TypeError(f"Non-string keys are not allowed (got {key!r})")
         if self.folder is not None and self._write_ctx is None:
             raise RuntimeError("Cannot write outside of a write() context")
-        if self.folder is not None and key in self._local.deleted:
-            self._delete_entries()
+        if key in self._deleted:
+            self._delete_entries({key})
         if self._folder_modified <= 0:
             self._read_info_files()
         if key in self._ram_data or key in self._key_info:
@@ -362,39 +367,44 @@ class CacheDict(tp.Generic[X]):
             raise KeyError(key)
         self._ram_data.pop(key, None)
         self._key_info.pop(key, None)
-        self._local.deleted.add(key)
+        self._deleted[key] = threading.get_ident()
         self._local.deleted_in_scope = True
 
-    def _delete_entries(self) -> None:
-        """Blank the entries of the deleted keys in all the info files, then delete
-        their data. Read from the current files: other processes may have added
-        copies, or replaced the files, since they were last read."""
-        keys, self._local.deleted = self._local.deleted, set()
+    def _delete_entries(self, keys: set[str]) -> None:
+        """Blank the entries of ``keys`` in all the info files, then delete their
+        data. Read from the current files: other processes may have added copies,
+        or replaced the files, since they were last read."""
         if not keys or self.folder is None or self._dumper is None:
             return
         contents = []
-        for fp in self.folder.iterdir():
-            if not fp.name.endswith("-info.jsonl"):
-                continue
-            writable = os.access(fp, os.W_OK)
-            mode = "rb+" if writable else "rb"
-            with contextlib.suppress(FileNotFoundError), fp.open(mode) as f:
-                end = 0
-                for line in f:
-                    start, end = end, end + len(line)
-                    if line[:1] != b"{":
-                        continue  # already deleted
-                    try:
-                        info = orjson.loads(line)
-                    except orjson.JSONDecodeError:
-                        continue  # partial write
-                    if info["#key"] not in keys:
-                        continue
-                    if not writable:
-                        raise PermissionError(f"Cannot delete {info['#key']!r} from {fp}")
-                    # deleted as soon as its first byte is blank
-                    os.pwrite(f.fileno(), b" " * (len(line) - 1), start)
-                    contents.append(info)
+        try:
+            for fp in self.folder.iterdir():
+                if not fp.name.endswith("-info.jsonl"):
+                    continue
+                writable = os.access(fp, os.W_OK)
+                mode = "rb+" if writable else "rb"
+                with contextlib.suppress(FileNotFoundError), fp.open(mode) as f:
+                    end = 0
+                    for line in f:
+                        start, end = end, end + len(line)
+                        if line[:1] != b"{":
+                            continue  # already deleted
+                        try:
+                            info = orjson.loads(line)
+                        except orjson.JSONDecodeError:
+                            continue  # partial write
+                        if info["#key"] not in keys:
+                            continue
+                        if not writable:
+                            msg = "Cannot delete %r from %s: no write permission"
+                            logger.warning(msg, info["#key"], fp)
+                            continue
+                        # deleted as soon as its first byte is blank
+                        os.pwrite(f.fileno(), b" " * (len(line) - 1), start)
+                        contents.append(info)
+        finally:
+            for key in keys:
+                self._deleted.pop(key, None)
         for content in contents:  # last: copies may share their data
             self._dumper.delete(content)
 
