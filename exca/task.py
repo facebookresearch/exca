@@ -235,13 +235,14 @@ class TaskInfra(base.BaseInfra, slurm.SubmititMixin):
             infras = [infras[k] for k in uid_index.values()]  # filter out repeated tasks
         state: _TaskInfraState = base._fast_state(self)  # type: ignore[assignment]
         if executor is None:
-            state.computed = True  # to ignore mode retry and forced from now on
             _ = [infra.job() for infra in infras]
+            state.computed = True  # to ignore mode retry and forced from now on
         else:
             executor.update_parameters(slurm_array_parallelism=max_workers)
             executor.folder.mkdir(exist_ok=True, parents=True)
             name = self.uid().split("/", maxsplit=1)[0]
             # select jobs to run
+            mode = self._effective_mode  # before the update: self may be in the array
             statuses: dict[Status, list[TaskInfra]] = collections.defaultdict(list)
             logger.debug("Checking status of %s tasks", len(infras))
             for i in infras:
@@ -251,9 +252,9 @@ class TaskInfra(base.BaseInfra, slurm.SubmititMixin):
             logger.debug("Found status: %s", {x: len(y) for x, y in statuses.items()})
             missing = list(statuses["not submitted"])
             to_clear: list[Status] = []
-            if self._effective_mode != "cached":
+            if mode != "cached":
                 to_clear.append("failed")
-            if self._effective_mode == "force":
+            if mode == "force":
                 to_clear.extend(["running", "completed"])
             for st in to_clear:
                 if not statuses[st]:
