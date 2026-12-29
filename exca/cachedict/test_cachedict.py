@@ -212,12 +212,10 @@ def test_info_jsonl_deletion_with_other_writers(tmp_path: Path) -> None:
         del cache["x"]
         assert "x" not in cache, "copies still in the files must be ignored"
         cache["x"] = 13
+    assert not (tmp_path / "duplicates-info.jsonl").exists(), "nothing left in it"
 
     cache = cd.CacheDict(folder=tmp_path, keep_in_ram=False)
     assert dict(cache.items()) == {"x": 13, "y": 12}
-    assert not (tmp_path / "duplicates-info.jsonl").exists(), (
-        "all its entries are deleted"
-    )
 
 
 def test_info_jsonl_partial_write(tmp_path: Path) -> None:
