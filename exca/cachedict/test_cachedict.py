@@ -229,6 +229,8 @@ def test_write_after_index_removal(tmp_path: Path) -> None:
         writer["y"] = np.array([2])
     cache: cd.CacheDict[np.ndarray] = cd.CacheDict(tmp_path)
     assert {k: v.tolist() for k, v in cache.items()} == {"y": [2]}
+    with pytest.raises(FileNotFoundError):  # not the value of y
+        _ = writer["x"]
 
 
 def test_info_jsonl_partial_write(tmp_path: Path) -> None:

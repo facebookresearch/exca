@@ -24,6 +24,7 @@ import socket
 import sys
 import threading
 import typing as tp
+import uuid
 from pathlib import Path
 
 import orjson
@@ -119,7 +120,8 @@ class DumpContext:
         self.options = DumpOptions()
         # write state
         self._thread_id = threading.get_native_id()
-        self._prefix = f"{socket.gethostname()}-{self._thread_id}"
+        self._thread_prefix = f"{socket.gethostname()}-{self._thread_id}"
+        self._prefix = self._thread_prefix
         self._stack: contextlib.ExitStack | None = None
         self._files: dict[str, tp.IO[bytes]] = {}
         self._created_files: set[Path] = set()
@@ -192,7 +194,17 @@ class DumpContext:
         self._stack = contextlib.ExitStack()
         self._stack.__enter__()
         self.folder.mkdir(parents=True, exist_ok=True)
+        # append to this thread's files if any, else to new ones
+        used = next(self.folder.glob(f"{self._thread_prefix}-*info.jsonl"), None)
+        if used is None:
+            self._set_new_prefix()
+        else:
+            self._prefix = used.name.removesuffix(self.INFO_SUFFIX)
         return self
+
+    def _set_new_prefix(self) -> None:
+        """Never used before: processes may still refer to files since removed."""
+        self._prefix = f"{self._thread_prefix}-{uuid.uuid4().hex[:8]}"
 
     def __exit__(self, *exc: tp.Any) -> None:
         if self._stack is None:
@@ -273,10 +285,9 @@ class DumpContext:
         """Top-level entry: serialize value, write JSONL line with #key.
         Returns index info (jsonl filename, byte range, content).
         Creates a shallow copy so ctx.key is isolated per entry."""
-        ctx = copy.copy(self)
-        ctx.key = key
         while True:
-            created = set(self._created_files)
+            ctx = copy.copy(self)
+            ctx.key = key
             info = ctx.dump(value, cache_type=cache_type)
             info["#key"] = key
             for fh in self._files.values():
@@ -291,7 +302,8 @@ class DumpContext:
                     break
             # removed by another process, which deleted all its entries: write new files
             self._files.clear()
-            self._created_files.intersection_update(created)
+            self._created_files.clear()
+            self._set_new_prefix()
         return {
             "jsonl": name,
             "byte_range": (offset, offset + len(line) + 1),
