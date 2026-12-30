@@ -508,6 +508,7 @@ class ConfDict(dict[str, tp.Any], metaclass=_ConfDictMeta):
     def flat(self) -> dict[str, tp.Any]:
         """Returns a flat dictionary such as
         {"training.dataloader.lr": 0.01, "training.optim.name": "Ada"}
+        (empty mappings are kept as values, e.g. {"training.callbacks": {}})
         """
         return _flatten(self)  # type: ignore
 
@@ -615,7 +616,7 @@ def _flatten(data: tp.Any) -> tp.Any:
         output = {}
         for x in data:
             y = _flatten(data[x])
-            if isinstance(y, abc.Mapping):
+            if isinstance(y, abc.Mapping) and y:  # an empty mapping stays a value
                 sub = {f"{x}{sep}{x2}".rstrip(sep): y2 for x2, y2 in y.items()}
                 output.update(sub)
             else:
