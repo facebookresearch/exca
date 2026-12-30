@@ -283,11 +283,12 @@ def test_update_converted_patch(convert: tp.Callable[[ConfDict], tp.Any]) -> Non
             "b": ConfDict.ops.DELETE,
             "n": {ConfDict.ops.AFTER: "a"},
             "c": {ConfDict.ops.REPLACE: True, "y": 1},
+            "m": {},
         }
     )
     base = ConfDict({"a": {}, "b": {}, "c": {"x": 0}})
     base.update(convert(patch))
-    assert list(base.items()) == [("a", {}), ("n", {}), ("c", {"y": 1})]
+    assert list(base.items()) == [("a", {}), ("n", {}), ("c", {"y": 1}), ("m", {})]
 
 
 def test_update_after_pop() -> None:
@@ -511,6 +512,14 @@ def test_flat_types() -> None:
     cfg = {"a": {"b": Path("blublu")}}
     flat = confdict.ConfDict(cfg).flat()
     assert flat == {"a.b": Path("blublu")}
+
+
+def test_flat_keeps_empty_mappings() -> None:
+    cfg = ConfDict({"a": {}, "b": {"c": {}, "d": 1}, "l": [{"k": {}}]})
+    flat = cfg.flat()
+    assert flat == {"a": {}, "b.c": {}, "b.d": 1, "l": [{"k": {}}]}
+    assert ConfDict(flat) == cfg
+    assert ConfDict(flat).to_uid() == cfg.to_uid()
 
 
 @pytest.mark.parametrize("ordered", (True, False))
